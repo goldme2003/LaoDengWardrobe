@@ -15,9 +15,9 @@
  *   7. 快照冲突策略（v2.2.0）：冲突时弹窗由用户三选一——使用云端覆盖本机 / 本机覆盖云端 / 智能合并
  *      （两端最新保留，实体新者胜 + 计数取 max）；「暂不处理」保留本机数据暂停上行，两侧快照
  *      自动存为冲突副本（30 天，服务端写入）；此前 v1.16.0 为云端覆盖本地；
- *   8. 会员档位：v2.0.0 为服务端权威（members 订单，支付回调写入）并在 login 后回写本地；
- *      v2.2.1（GLM模型版·测试态）改为本地自由选择，login 不再以服务端档位覆盖本地（见 applyLoginResult），
- *      档位仍不入快照、客户端不上报；
+ *   8. 会员档位：v2.0.0 为服务端权威（members 订单，支付回调写入）；v2.2.1 测试态曾改为本地自由选择、
+ *      login 不覆盖本地档位；v2.3.1 修复——登录即以服务端档位覆盖本地并同步同步额度（会员页本地切换
+ *      仍可用于测试，重新登录后以云端为准）；档位不入快照、客户端不上报；
  *   9. 单端互踢（v1.19.0，需求方确认）：登录上报 deviceId，服务端登记唯一活跃设备；
  *      pull/push/photoStat 被判非活跃设备时返回 KICKED → 本机进入 kicked 态，暂停云端读写（本地数据保留），
  *      「立即同步」重新登录后接管（顶掉另一设备）。
@@ -28,7 +28,7 @@ import { create } from 'zustand';
 import { CLOUD_READY } from '@/config/cloud';
 import { USER_SYNC_FN_NAME } from '@/config/cloud';
 import { useWardrobeStore, LdwData } from '@/store/useWardrobeStore';
-import { tierOf, MemberTier, MemberUsage, rolledUsage } from '@/services/entitlement';
+import { tierOf, TIER_ORDER, MemberTier, MemberUsage, rolledUsage } from '@/services/entitlement';
 import {
   Wardrobe,
   ClothingItem,
@@ -515,22 +515,28 @@ const applyLoginResult = (res: {
 }) => {
   const store = useWardrobeStore.getState();
   store.patchSyncMeta({ openid: res.openid });
-  // v2.2.1（GLM模型版·测试态）：会员档位由本地自由选择——登录不再以服务端订单档位覆盖本地，
-  // 同步额度（可同步衣橱数 / 照片容量）随本地档位生效，便于测试各档位的云同步表现
-  const localTier = tierOf(store.memberTier);
-  const maxWardrobes = localTier.maxSyncWardrobes ?? 999;
+  // v2.3.1 修复：登录即同步会员状态——服务端档位（members 订单权威，payCallback 写入）
+  // 立即覆盖本地档位与同步额度；v2.2.1 测试态曾约定「登录不覆盖本地档位」，
+  // 导致换设备/重装/重启登录后会员状态不更新（云端 svip 本地仍显示旧档位）。
+  // 会员中心页本地切换仍可用于测试各档位，但重新登录后以云端档位为准。
+  const serverTier: MemberTier = TIER_ORDER.includes(res.tier) ? res.tier : 'free';
+  const tierChanged = serverTier !== store.memberTier;
+  if (tierChanged) {
+    store.setMemberTier(serverTier);
+  }
+  const maxWardrobes = res.maxWardrobes || (tierOf(serverTier).maxSyncWardrobes ?? 999);
   setSyncState({
     openid: res.openid,
-    tier: store.memberTier,
+    tier: serverTier,
     maxWardrobes,
-    photoQuotaMB: localTier.photoQuotaMB,
+    photoQuotaMB: res.photoQuotaMB || tierOf(serverTier).photoQuotaMB,
     photoBytes: res.photoBytes,
     hasRemote: res.hasRemote,
     errorMsg: ''
   });
-  // 同步衣橱选择初始化（null = 未设置）
+  // 同步衣橱选择初始化（null = 未设置）；档位变化时按服务端上限重置（升级放开/降级收敛）
   const cur = useWardrobeStore.getState();
-  if (!cur.syncWardrobeIds) {
+  if (!cur.syncWardrobeIds || tierChanged) {
     cur.setSyncWardrobeIds(initSyncWardrobeIds(cur, maxWardrobes));
   }
 };
