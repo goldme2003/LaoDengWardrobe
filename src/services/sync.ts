@@ -5,7 +5,10 @@
  *   3. 实体合并（设计方案 5.5：按 id 合并、updatedAt 新者胜、计数器取 max、集合取并集、合并原子化）；
  *   4. 同步范围裁剪（4.4：所选衣橱 + 衣物/日记/备选/身体数据/计数器 + 全局自定义项/品牌/场景 + 会员用量计数；
  *      明日穿搭勾选、推荐缓存、推荐产物、城市不上云；v1.19.0 起用量计数（含每日推荐套数）上云）；
- *   5. 3s 防抖上行（commit 打脏后自动触发）；
+ *   5. v2.3.0 手工同步：小程序运行期间不自动同步——3s 防抖上行与回前台自动同步已移除；
+ *      登录仅同步会员信息（openid/档位/额度/用量容量），并比对本地与云端数据版本，
+ *      本地不是最新版时提示用户是否同步；数据同步一律由用户手动触发，
+ *      「立即同步」先由用户选择同步策略：智能合并 / 云端覆盖本机 / 本机覆盖云端；
  *   6. 照片上传（衣物/日记/试穿照片，分批 5 张、路径去重、容量按档位约束、fileID 回填不打脏；
  *      v1.21.0 起试穿照片随同步上传——此前仅衣物/日记上传，快照内试穿照片为本地临时路径，
  *      换设备拉取、云端覆盖回写或微信清理临时文件后路径失效，导致试穿图片无法显示）；
@@ -42,7 +45,7 @@ export type SyncStatus =
   | 'logging-in' // 登录中
   | 'disabled' // 已登录但云同步开关关闭
   | 'ready' // 已同步（无待上行变更）
-  | 'pending' // 有变更待上行（防抖/重试中）
+  | 'pending' // 有变更待上行（需用户手动同步；v2.3.0 起不再自动上行）
   | 'syncing' // 同步中
   | 'kicked' // v1.19.0：账号已在其他设备登录，本机暂停云同步（本地数据保留，可手动「立即同步」接管）
   | 'error'; // 登录或同步失败（可重试；v2.2.0 起冲突弹窗未处理时也置 error，本机数据保留）
@@ -100,18 +103,36 @@ const canSync = (): boolean => tierOf(useWardrobeStore.getState().memberTier).cl
 /** v2.2.0：冲突处理选择（用户三选一：云端覆盖本机 / 本机覆盖云端 / 智能合并；取消 = 暂不处理） */
 type ConflictChoice = 'cloud' | 'local' | 'merge' | 'later';
 
+interface WxActionSheetOption {
+  itemList: string[];
+  itemColor?: string;
+  /** weapp 2.14.0+：顶部说明文字 */
+  alertText?: string;
+}
+
+/** v2.3.0：手工同步策略（用户三选一；取消 = 本次不同步） */
+export type SyncStrategy = 'merge' | 'cloud' | 'local';
+
+/** v2.3.0：手工同步策略选择弹窗（ActionSheet 三选一；取消/异常视为放弃本次同步） */
+export const askSyncStrategy = async (): Promise<SyncStrategy | null> => {
+  try {
+    const res = await Taro.showActionSheet({
+      alertText: '请选择云同步策略',
+      itemList: ['智能合并（保留两端最新，推荐）', '使用云端数据（覆盖本机）', '使用本机数据（覆盖云端）'],
+      itemColor: '#4a3524'
+    } as WxActionSheetOption);
+    return res.tapIndex === 0 ? 'merge' : res.tapIndex === 1 ? 'cloud' : res.tapIndex === 2 ? 'local' : null;
+  } catch (e) {
+    return null;
+  }
+};
+
 /** v2.2.0：存在未处理的冲突时置 true——自动同步（防抖/回前台）跳过 push，避免反复弹窗或静默覆盖；
  * 「立即同步」（syncNow）会重置该标记并重新弹出选择 */
 let conflictPending = false;
 
 /** 冲突处理选择弹窗（ActionSheet 三选一；取消/异常视为「暂不处理」，不静默丢任何一侧数据） */
 const askConflictChoice = async (): Promise<ConflictChoice> => {
-  interface WxActionSheetOption {
-    itemList: string[];
-    itemColor?: string;
-    /** weapp 2.14.0+：顶部说明文字 */
-    alertText?: string;
-  }
   try {
     const res = await Taro.showActionSheet({
       alertText: '检测到云端与本机数据版本冲突，请选择处理方式（两侧快照已自动存为冲突副本，保留 30 天）',
@@ -124,7 +145,6 @@ const askConflictChoice = async (): Promise<ConflictChoice> => {
   }
 };
 
-const PUSH_DEBOUNCE_MS = 3000;
 /** 指数退避重试上限（登录与同步共用，超限后停止自动重试，可手动触发） */
 const MAX_RETRY = 5;
 const RETRY_BASE_MS = 2000;
@@ -133,11 +153,9 @@ const PHOTO_UPLOAD_MAP_KEY = 'ldw_photo_upload_map';
 /** v1.19.0：设备标识持久化 key（单端互踢判定依据） */
 const DEVICE_ID_KEY = 'ldw_device_id';
 
-let pushTimer: ReturnType<typeof setTimeout> | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryCount = 0;
 let syncing = false;
-let watcherRegistered = false;
 
 /** v1.19.0：设备标识（本地生成并持久化；登录上报服务端登记为唯一活跃设备） */
 const getDeviceId = (): string => {
@@ -152,12 +170,8 @@ const getDeviceId = (): string => {
   }
 };
 
-/** v1.19.0：被其他设备顶下线——清理定时器、进入 kicked 态；本地数据保留，仅暂停云端读写 */
+/** v1.19.0：被其他设备顶下线——进入 kicked 态；本地数据保留，仅暂停云端读写 */
 const handleKicked = (): void => {
-  if (pushTimer) {
-    clearTimeout(pushTimer);
-    pushTimer = null;
-  }
   setSyncState({ status: 'kicked', errorMsg: '' });
   Taro.showToast({ title: '账号已在其他设备登录，本机已暂停云同步', icon: 'none', duration: 2500 });
   console.warn('[Sync] 已被其他设备顶下线，本机暂停云同步（「立即同步」可重新接管）');
@@ -521,8 +535,12 @@ const applyLoginResult = (res: {
   }
 };
 
-/** 登录 + 首次同步（启动时调用；失败指数退避重试，期间保持纯本地模式） */
-export const loginAndSync = async (): Promise<void> => {
+/** 登录（启动时静默调用；失败指数退避重试，期间保持纯本地模式）。
+ * v2.3.0：登录仅同步会员信息（openid/档位/额度/照片用量），不再自动同步数据；
+ * 随后比对本地与云端数据版本——云端比本机新（本机不是最新版）时弹窗提示用户是否同步，
+ * 用户确认后再选择同步策略执行；取消则保持本机现状，不发起任何数据同步。
+ * fromManual = 由 syncNow/setCloudSync 调起时跳过版本提示（随后本就有同步动作）。 */
+export const loginAndSync = async (opts?: { fromManual?: boolean }): Promise<void> => {
   if (!CLOUD_READY) return;
   const store = useWardrobeStore.getState();
   setSyncState({ status: 'logging-in', errorMsg: '' });
@@ -561,11 +579,37 @@ export const loginAndSync = async (): Promise<void> => {
       setSyncState({ status: 'disabled' });
       return;
     }
-    const enabled = cur.cloudSyncEnabled;
-    if (enabled) {
-      await syncOnce();
-    } else {
-      setSyncState({ status: 'disabled' });
+    const meta = cur.syncMeta;
+    // v2.3.0：不再自动同步——仅更新状态条（开关开启且有未上行变更 = pending）
+    setSyncState({
+      status: cur.cloudSyncEnabled ? (meta.dirty ? 'pending' : 'ready') : 'disabled'
+    });
+    // v2.3.0：登录后检查本地与云端版本——云端比本机新（本机不是最新版）时提示用户是否同步
+    const remoteVersion = result.dataVersion || 0;
+    if (result.hasRemote && remoteVersion > meta.lastSyncedVersion && !opts?.fromManual) {
+      console.info(
+        '[Sync] 云端版本比本机新, cloud =', remoteVersion, 'local synced =', meta.lastSyncedVersion
+      );
+      const go = await new Promise<boolean>((resolve) => {
+        Taro.showModal({
+          title: '发现云端新数据',
+          content: '云端数据版本比本机更新，是否同步到本机？',
+          confirmText: '同步',
+          cancelText: '暂不同步',
+          success: (r) => resolve(!!r.confirm),
+          fail: () => resolve(false)
+        });
+      });
+      if (!go) {
+        console.info('[Sync] 用户选择暂不同步，本机数据保持现状');
+        return;
+      }
+      const strategy = await askSyncStrategy();
+      if (strategy) {
+        await syncOnce({ strategy, manual: true });
+      } else {
+        Taro.showToast({ title: '已取消同步', icon: 'none' });
+      }
     }
   } catch (e: any) {
     console.warn('[Sync] 登录失败（自动重试）:', e?.message || e);
@@ -745,8 +789,8 @@ const pushSnapshot = async (force = false): Promise<boolean> => {
   throw new Error(result.message || '上行失败');
 };
 
-/** pull + 合并（设计方案 5.4/5.5） */
-const pullAndMerge = async (): Promise<void> => {
+/** 拉取云端快照（v2.3.0 自 pullAndMerge 抽出；返回 null = 云端无有效快照或被顶下线） */
+const fetchRemote = async (): Promise<{ remote: SnapshotData; version: number } | null> => {
   const res = await Taro.cloud.callFunction({
     name: USER_SYNC_FN_NAME,
     data: { action: 'pull', deviceId: getDeviceId() }
@@ -755,12 +799,21 @@ const pullAndMerge = async (): Promise<void> => {
   if (result.code === 'KICKED') {
     // v1.19.0：单端互踢——本机已被顶下线，停止下行
     handleKicked();
-    return;
+    return null;
   }
-  if (result.code !== 'OK' || !result.data) return;
+  if (result.code !== 'OK' || !result.data) return null;
   const remote = normalizeSnapshot(result.data);
-  if (!remote || remote.wardrobes.length === 0) return;
-  const remoteVersion = result.dataVersion || 0;
+  if (!remote || remote.wardrobes.length === 0) return null;
+  return { remote, version: result.dataVersion || 0 };
+};
+
+/** pull + 合并（设计方案 5.4/5.5） */
+const pullAndMerge = async (): Promise<void> => {
+  const fetched = await fetchRemote();
+  // pull 阶段被顶下线时不再合并
+  if (useSyncStore.getState().status === 'kicked') return;
+  if (!fetched) return;
+  const { remote, version: remoteVersion } = fetched;
   const meta = useWardrobeStore.getState().syncMeta;
   if (remoteVersion <= meta.lastSyncedVersion && !meta.dirty) return;
 
@@ -781,8 +834,13 @@ const pullAndMerge = async (): Promise<void> => {
   );
 };
 
-/** 完整同步一轮：pull 合并 → 照片上传 → push（照片回填后上行携带 fileID） */
-export const syncOnce = async (): Promise<boolean> => {
+/** 同步一轮（v2.3.0：策略化）。
+ * strategy 默认 merge = pull 合并 → 照片上传 → push（照片回填后上行携带 fileID）；
+ * cloud = 拉取云端快照整体覆盖本机（同步范围内以云端为准，范围外数据保留；云端无快照则强制上行对齐）；
+ * local = 对齐云端版本后强制上行（本机覆盖云端）。
+ * manual = true（用户手动触发）时不要求云同步开关已开启；自动路径（开关开启即同步）已随 v2.3.0 移除，
+ * 现仅 setCloudSync 开启开关与用户手动同步两处调用。 */
+export const syncOnce = async (opts?: { strategy?: SyncStrategy; manual?: boolean }): Promise<boolean> => {
   if (!CLOUD_READY || syncing) return false;
   const s = useWardrobeStore.getState();
   // v1.15.1：档位门控——free 不发起任何同步；开关残留开启时纠正为关闭
@@ -790,12 +848,48 @@ export const syncOnce = async (): Promise<boolean> => {
     if (s.cloudSyncEnabled) s.setCloudSyncEnabled(false);
     return false;
   }
-  if (!s.syncMeta.openid || !s.cloudSyncEnabled) return false;
+  if (!s.syncMeta.openid) return false;
+  if (!s.cloudSyncEnabled && !opts?.manual) return false;
   // v1.19.0：kicked 态不发同步（先经 syncNow/loginAndSync 重新接管）
   if (useSyncStore.getState().status === 'kicked') return false;
   syncing = true;
   setSyncState({ status: 'syncing' });
+  const strategy: SyncStrategy = opts?.strategy || 'merge';
   try {
+    if (strategy === 'cloud') {
+      const fetched = await fetchRemote();
+      // pull 阶段被顶下线时不再覆盖/上行
+      if (useSyncStore.getState().status === 'kicked') {
+        syncing = false;
+        return false;
+      }
+      if (fetched && applyRemoteOverwrite(fetched.remote, fetched.version)) {
+        syncing = false;
+        setSyncState({ status: 'ready', hasRemote: true, errorMsg: '' });
+        return true;
+      }
+      // 云端无有效快照（如刚清空云端）：保留本地并强制上行对齐版本
+      useWardrobeStore.getState().patchSyncMeta({ lastSyncedVersion: fetched ? fetched.version : 0 });
+      const ok = await pushSnapshot(true);
+      syncing = false;
+      if (ok && useSyncStore.getState().status !== 'kicked') setSyncState({ status: 'ready' });
+      return ok;
+    }
+    if (strategy === 'local') {
+      const fetched = await fetchRemote();
+      if (useSyncStore.getState().status === 'kicked') {
+        syncing = false;
+        return false;
+      }
+      // 对齐下行游标后强制上行（服务端 force 接受，本机数据覆盖云端）
+      if (fetched) useWardrobeStore.getState().patchSyncMeta({ lastSyncedVersion: fetched.version });
+      await uploadPendingPhotos();
+      const ok = await pushSnapshot(true);
+      syncing = false;
+      if (ok && useSyncStore.getState().status !== 'kicked') setSyncState({ status: 'ready' });
+      return ok;
+    }
+    // merge：完整同步一轮
     await pullAndMerge();
     // pull 阶段被顶下线时不再继续上传/上行
     if (useSyncStore.getState().status === 'kicked') {
@@ -817,76 +911,34 @@ export const syncOnce = async (): Promise<boolean> => {
     syncing = false;
     // v1.19.0：kicked 态不被 error 覆盖
     if (useSyncStore.getState().status === 'kicked') return false;
-    console.warn('[Sync] 同步失败（稍后重试）:', e?.message || e);
+    console.warn('[Sync] 同步失败:', e?.message || e);
     setSyncState({ status: 'error', errorMsg: e?.message || '同步失败' });
     return false;
   }
 };
 
-/** 3s 防抖上行（store commit 打脏后经订阅触发） */
-export const schedulePush = (): void => {
-  if (!CLOUD_READY) return;
-  const s = useWardrobeStore.getState();
-  // v1.15.1：档位门控——free 不防抖上行（含开关残留纠正）
-  if (!canSync()) {
-    if (s.cloudSyncEnabled) s.setCloudSyncEnabled(false);
-    return;
-  }
-  if (!s.cloudSyncEnabled || !s.syncMeta.openid) return;
-  // v1.19.0：kicked 态不防抖上行
-  if (useSyncStore.getState().status === 'kicked') return;
-  if (pushTimer) clearTimeout(pushTimer);
-  setSyncState({ status: 'pending' });
-  pushTimer = setTimeout(() => {
-    pushTimer = null;
-    void syncOnce();
-  }, PUSH_DEBOUNCE_MS);
-};
+/** v2.3.0：3s 防抖自动上行与 store 脏标记监听已移除——小程序运行期间除非用户手动同步，否则不自动同步。
+ * 本地变更仅置脏（syncMeta.dirty），等待用户「立即同步」时按所选策略上行。 */
 
-/** 监听 store 写操作（脏标记 → 防抖上行）；幂等，模块首次使用时注册。
- * v2.0.0：档位上行通道（setTier）已随测试模式移除——客户端不上报档位（档位不入快照）；
- * v2.2.1（GLM模型版·测试态）：档位由会员页本地自由切换，login 不再回写服务端档位。 */
-const registerWatcher = (): void => {
-  if (watcherRegistered) return;
-  watcherRegistered = true;
-  useWardrobeStore.subscribe((state, prev) => {
-    if (state.syncMeta.dirty && state.syncMeta.dataVersion !== prev.syncMeta.dataVersion) {
-      schedulePush();
-    }
-  });
-};
+/** 回到前台：v2.3.0 起不再自动同步（保留入口兼容 app.tsx 调用，无动作） */
+export const onAppShow = (): void => {};
 
-/** 回到前台：开关开启时立即同步一轮（设计方案 5.4） */
-export const onAppShow = (): void => {
-  if (!CLOUD_READY) return;
-  registerWatcher();
-  const s = useWardrobeStore.getState();
-  if (!s.syncMeta.openid) return;
-  // v1.15.1：档位门控——free 不同步（含开关残留纠正）
-  if (!canSync()) {
-    if (s.cloudSyncEnabled) s.setCloudSyncEnabled(false);
-    return;
-  }
-  if (!s.cloudSyncEnabled) return;
-  void syncOnce();
-};
-
-/** 应用启动：注册脏标记监听 + 静默登录（强制登录，失败自动重试） */
+/** 应用启动：静默登录（仅同步会员信息；登录后如云端版本比本机新，会提示用户是否同步，见 loginAndSync） */
 export const initSync = (): void => {
   if (!CLOUD_READY) return;
-  registerWatcher();
   void loginAndSync();
 };
 
-/** 手动同步（mine 页「立即同步」；登录失败时先重试登录；v1.19.0 被顶下线时重新登录接管；
- * v2.2.0：重置冲突待处理标记——手动同步重新弹出冲突处理选择） */
+/** 手工同步（云同步页「立即同步」；v2.3.0 运行期间唯一的数据同步入口）。
+ * 登录失败时先重试登录；被顶下线时重新登录接管（顶掉另一端）；重置冲突待处理标记；
+ * 随后由用户选择同步策略（智能合并 / 云端覆盖本机 / 本机覆盖云端）后执行。 */
 export const syncNow = async (): Promise<boolean> => {
   if (!CLOUD_READY) return false;
   conflictPending = false;
   const st = useSyncStore.getState();
   if (!useWardrobeStore.getState().syncMeta.openid || st.status === 'kicked') {
     retryCount = 0;
-    await loginAndSync(); // 重新登录即接管活跃设备（顶掉另一端）
+    await loginAndSync({ fromManual: true }); // 重新登录即接管活跃设备（顶掉另一端）
   }
   if (useSyncStore.getState().status === 'kicked') return false; // 登录失败仍处 kicked
   // v2.2.7：云端数据已被清空且本机未打脏时，手动同步给出上传策略选择——
@@ -916,7 +968,23 @@ export const syncNow = async (): Promise<boolean> => {
     // 打脏后走正常上行（baseVersion=0 与服务端一致，直接接受）
     useWardrobeStore.getState().patchSyncMeta({ dirty: true });
   }
-  return syncOnce();
+  // v2.3.0：由用户手动选择同步策略后执行
+  const strategy = await askSyncStrategy();
+  if (!strategy) {
+    Taro.showToast({ title: '已取消同步', icon: 'none' });
+    return false;
+  }
+  const ok = await syncOnce({ strategy, manual: true });
+  if (ok && useSyncStore.getState().status !== 'kicked') {
+    const msg =
+      strategy === 'cloud'
+        ? '已使用云端数据覆盖本机'
+        : strategy === 'local'
+          ? '已使用本机数据覆盖云端'
+          : '同步完成（智能合并）';
+    Taro.showToast({ title: msg, icon: 'none', duration: 2000 });
+  }
+  return ok;
 };
 
 /** ---------- 云同步开关 ---------- */
@@ -947,10 +1015,6 @@ export const setCloudSync = async (enabled: boolean): Promise<boolean> => {
     Taro.showToast({ title: '云同步已开启', icon: 'success', duration: 1500 });
     void syncOnce();
   } else {
-    if (pushTimer) {
-      clearTimeout(pushTimer);
-      pushTimer = null;
-    }
     setSyncState({ status: 'disabled' });
   }
   return true;
@@ -1110,11 +1174,7 @@ export const deleteCloudData = async (): Promise<boolean> => {
     return false;
   }
   try {
-    // v2.2.6：先取消排队中的防抖上行，避免删除请求刚返回时旧的 push 又把数据写回云端
-    if (pushTimer) {
-      clearTimeout(pushTimer);
-      pushTimer = null;
-    }
+    // v2.2.6：删除前不再排队上行（v2.3.0 起本就无自动上行），避免删除请求刚返回时旧 push 把数据写回云端
     const res = await Taro.cloud.callFunction({
       name: USER_SYNC_FN_NAME,
       data: { action: 'deleteCloud' }

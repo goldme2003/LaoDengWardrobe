@@ -57,7 +57,7 @@ const MinePage: React.FC = () => {
       case 'kicked':
         return '账号已在其他设备登录，本机已暂停云同步';
       case 'pending':
-        return '有变更待上行（稍后自动同步）';
+        return '有变更待上行（云同步页手动同步）';
       case 'ready':
         return time ? `已同步 ${time}` : '已连接云端';
       case 'error':

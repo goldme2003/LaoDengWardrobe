@@ -6,7 +6,7 @@ import {
   TIERS,
   TIER_ORDER,
   tierOf,
-  weatherLevelLabel,
+  BENEFIT_ROWS,
   MemberTier
 } from '@/services/entitlement';
 import { FEATURES } from '@/config/features';
@@ -15,54 +15,14 @@ import styles from './index.module.scss';
 /** 开发者联系电话（售后与联系卡展示，点击复制） */
 const DEV_CONTACT_PHONE = '17612733117';
 
-/** 权益矩阵行（与 PRD 10.6 三档矩阵一致；v1.10.0 文案修正 + 新增明日推荐次数；v1.19.1 权益数值调整 + 出差推荐前置） */
-const BENEFIT_ROWS: { label: string; values: Record<MemberTier, string> }[] = [
-  { label: '衣橱数量', values: { free: '1 个', vip: '3 个', svip: '8 个' } },
-  {
-    // v1.19.1：出差推荐前置到第二行；VIP 调整为 2 次/月
-    label: '出差推荐',
-    values: { free: '无', vip: '2 次/月', svip: '无限次' }
-  },
-  {
-    label: '服装批量导入 / 分类',
-    // v1.10.0：普通版为「无」（该功能为会员权益，非「即将上线」）；v1.11.0：功能已上线、额度开始计数；v1.19.1：SVIP 无限次
-    values: { free: '无', vip: '5 次/月', svip: '无限次' }
-  },
-  {
-    // v1.11.0（重点变更）：衣物属性自动识别为 VIP 及以上专属，普通版不自动识别
-    label: '衣物属性自动识别',
-    values: { free: '无', vip: '✓', svip: '✓' }
-  },
-  { label: '当季推荐图组', values: { free: '无（本地示例）', vip: '1 张/天', svip: '2 张/天' } },
-  {
-    label: '天气穿搭推荐',
-    values: {
-      free: weatherLevelLabel.basic,
-      vip: weatherLevelLabel.plus,
-      svip: weatherLevelLabel.full
-    }
-  },
-  {
-    // v1.10.0：明日推荐次数——生成后当天缓存，套数用尽不再生成（左右滑动查看）；v1.19.1：普通版 0 套
-    label: '明日推荐次数',
-    values: { free: '0 套/天', vip: '2 套/天', svip: '5 套/天' }
-  },
-  {
-    // v1.19.1：时尚穿搭推荐 VIP 2 次/月、SVIP 5 次/月（功能待上线，权益额度自上线后开始计数）
-    label: '时尚穿搭推荐',
-    values: { free: '无', vip: '2 次/月', svip: '5 次/月' }
-  },
-  {
-    // v1.15.0（R-5）：云同步 M1 已落地；v1.19.1：VIP 可同步 3 个衣橱，SVIP 全部
-    label: '云同步',
-    values: { free: '本地存储', vip: '云端 · 3 个衣橱', svip: '云端 · 全部衣橱' }
-  },
-  {
-    // v1.15.0（R-5）：照片云容量（仅衣物/日记照片；推荐产物不上云）
-    label: '照片云容量',
-    values: { free: '—', vip: '500MB', svip: '2GB' }
-  }
-];
+/** 页尾权益说明（数值随配置生成，测试加成与页面矩阵口径一致） */
+const fmtTimes = (v: number | null) => (v === null ? '无限次' : `${v} 次/月`);
+const vipCfg = tierOf('vip');
+const svipCfg = tierOf('svip');
+const FOOT_TIP = `会员权益说明：服装批量导入已上线（VIP ${fmtTimes(vipCfg.batchImportPerMonth)}、SVIP ${fmtTimes(svipCfg.batchImportPerMonth)}，按批量任务计次）；衣物属性自动识别为 VIP/SVIP 专属（普通版不自动识别）；出差推荐 VIP ${fmtTimes(vipCfg.tripPerMonth)}、SVIP ${fmtTimes(svipCfg.tripPerMonth)}；时尚穿搭推荐为待上线功能（VIP ${fmtTimes(vipCfg.fashionPerMonth)}、SVIP ${fmtTimes(svipCfg.fashionPerMonth)}，权益额度自功能上线后开始计数）；明日推荐套数每日生成后当天缓存、次日重新生成；云同步已上线（登录后可在「我的 → 云同步」开启，VIP 可同步 ${vipCfg.maxSyncWardrobes} 个衣橱、SVIP 全部，冲突副本保留 30 天）；会员一次开通、永久有效。`;
+
+/* 权益矩阵已迁至 src/config/membership.ts（v2.3.0）：BENEFIT_ROWS 由三档配置生成，
+ * 调整会员策略只改配置文件，页面不再硬编码数值。 */
 
 /** 会员中心页（v1.9.0，F-19）：三档权益对比 + 价格 + 档位切换入口。
  * v2.2.1（GLM模型版）：支付功能已关闭（FEATURES.paymentEnabled = false）——支付/退款的调用入口
@@ -209,9 +169,7 @@ const MemberPage: React.FC = () => {
         </Text>
       </View>
 
-      <Text className={styles.footTip}>
-        会员权益说明：服装批量导入已上线（VIP 5 次/月、SVIP 无限次，按批量任务计次）；衣物属性自动识别为 VIP/SVIP 专属（普通版不自动识别）；出差推荐 VIP 2 次/月、SVIP 无限次；时尚穿搭推荐为待上线功能（VIP 2 次/月、SVIP 5 次/月，权益额度自功能上线后开始计数）；明日推荐套数每日生成后当天缓存、次日重新生成（普通版不含）；云同步已上线（登录后可在「我的 → 云同步」开启，VIP 可同步 3 个衣橱、SVIP 全部，冲突副本保留 30 天）；会员一次开通、永久有效。
-      </Text>
+      <Text className={styles.footTip}>{FOOT_TIP}</Text>
     </View>
   );
 };
