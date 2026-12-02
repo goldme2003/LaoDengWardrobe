@@ -89,6 +89,8 @@ const WardrobePage: React.FC = () => {
   // v1.6.1：出差模式
   const [mode, setMode] = useState<'local' | 'trip'>('local');
   const [tripCity, setTripCity] = useState<string>('');
+  // v2.3.3：点击「出差天气」后请求 WeatherCard 弹出城市选择面板的信号（每次进入出差模式自增）
+  const [tripSheetSignal, setTripSheetSignal] = useState(0);
 
   // 滚动联动状态（用 ref，避免高频渲染）
   const lastScrollTop = useRef(0);
@@ -148,6 +150,8 @@ const WardrobePage: React.FC = () => {
   });
 
   const loadWeather = useCallback(async () => {
+    // v2.3.3：出差模式未选定目的地时不查询（点击「出差天气」先弹城市选择框，选定后再查）
+    if (mode === 'trip' && !tripCity) return;
     setWeatherLoading(true);
     setWeatherFailed(false);
     setWeatherCity(activeCity);
@@ -160,7 +164,7 @@ const WardrobePage: React.FC = () => {
     } finally {
       setWeatherLoading(false);
     }
-  }, [activeCity]);
+  }, [activeCity, mode, tripCity]);
 
   // v1.7.0：城市变化（含启动自动定位刷新）后自动重载天气——
   // 修复「定位刷新了 city 但天气仍停留在旧城市/默认城市」的问题；
@@ -266,7 +270,15 @@ const WardrobePage: React.FC = () => {
         if (q.kind === 'counted') recordTripUse();
       }
       setMode(m);
-      setWeatherTick((t) => t + 1);
+      if (m === 'trip') {
+        // v2.3.3：切出差模式先清空天气（防止本地天气被误用于出差推荐），
+        // 并发出弹层信号让城市选择框立即弹出，选定目的地后再查天气与推荐
+        setWeather(null);
+        setWeatherFailed(false);
+        setTripSheetSignal((s) => s + 1);
+      } else {
+        setWeatherTick((t) => t + 1);
+      }
     },
     [memberTier, memberUsage.tripUsed, recordTripUse, goMember]
   );
@@ -966,11 +978,14 @@ const WardrobePage: React.FC = () => {
         onSwitchMode={handleSwitchMode}
         activeCity={activeCity}
         located={mode === 'local' && citySource === 'located'}
+        tripSheetSignal={tripSheetSignal}
         onSelectCity={(c) => {
-          if (c === activeCity) return;
           if (mode === 'trip') {
+            // v2.3.3：出差模式选城——同城且已有天气时跳过；同城但天气被清（重新进入出差模式）仍需查询
+            if (c === tripCity && weather) return;
             setTripCity(c);
           } else {
+            if (c === activeCity) return;
             setCity(c, 'manual'); // v1.8.0（F-17）：手动选城标记来源，定位图标随之消失
           }
           setWeatherTick((t) => t + 1);
