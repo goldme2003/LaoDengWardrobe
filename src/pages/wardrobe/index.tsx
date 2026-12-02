@@ -891,9 +891,13 @@ const WardrobePage: React.FC = () => {
 
   // v1.2.0：取消手风琴「滑动自动收起/展开」（原自动缩放导致浏览时空间反复变化）
   // 分组默认全部展开，仅保留手动点击组头展开/收起；滚动只用于同步右侧标签栏选中态。
+  // v2.3.2：手动定位（点击侧边栏）/组头收展后 500ms 内屏蔽滚动联动——
+  // pageScrollTo 平滑滚动经过中间分组时，激活线扫过会来回改写选中态，导致右侧标签
+  // 在点击项与途经项之间波动后才定位回点击项；屏蔽窗口覆盖滚动动画（300ms）+ 余量。
   usePageScroll(() => {
     if (!showAccordion) return;
     const nowTs = Date.now();
+    if (nowTs - lastManualTs.current < 500) return;
     if (nowTs - lastSyncTs.current < 120) return;
     lastSyncTs.current = nowTs;
     syncActiveType();
