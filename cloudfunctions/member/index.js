@@ -98,7 +98,7 @@ function httpJson(urlPath, { method = 'GET', body = '', timeout = 15000 } = {}) 
  * 因此下单实时换取，不做长期缓存） */
 async function code2Session(jsCode) {
   const path =
-    `/sns/jscode2session?appid=${process.env.WX_APPID || 'wxe42fe1ecc2645be1'}` +
+    `/sns/jscode2session?appid=${process.env.WX_APPID || 'wx39b06c23f0c0b71e'}` +
     `&secret=${encodeURIComponent(WX_APP_SECRET)}&js_code=${encodeURIComponent(jsCode)}` +
     '&grant_type=authorization_code';
   const res = await httpJson(path);
@@ -160,7 +160,7 @@ async function deliverOrder(order, wxOrderId) {
 async function getAccessToken() {
   const body = JSON.stringify({
     grant_type: 'client_credential',
-    appid: process.env.WX_APPID || 'wxe42fe1ecc2645be1',
+    appid: process.env.WX_APPID || 'wx39b06c23f0c0b71e',
     secret: WX_APP_SECRET
   });
   const res = await httpJson('/cgi-bin/stable_token', { method: 'POST', body });
