@@ -1,4 +1,4 @@
-/** 会员中心云函数（v1.9.0，F-19；v2.5.0 重写为微信支付「服务商模式」APIv3 通道）
+/** 会员中心云函数（v1.9.0，F-19；v2.5.0 改造为微信支付「直连商户模式」APIv3 通道）
  * 入参：{ action: 'ping' | 'getMember' | 'createOrder' | 'queryOrder' | 'listOrders' | 'refundOrder', tier?, orderId?, reason? }
  * 出参：
  *   getMember   → { code:'OK', tier:'free'|'vip'|'svip' }
@@ -7,25 +7,21 @@
  *   queryOrder  → { code:'OK'|'NOT_PAID'|'BAD_PARAM'|'NOT_CONFIGURED', delivered?, tier?, message?, provider? }
  *   listOrders  → { code:'OK', orders:[...] }
  *   refundOrder → { code:'OK'|'REFUND_IN_PROGRESS'|'ALREADY_REFUNDED'|'REFUND_FAILED'|..., ... }
- * 背景（v2.5.0，依据官方《微信支付服务商模式 APIv3》文档）：
- *   1. 此前 v2.1.0–v2.4.0 走「虚拟支付（个人主体专用，wx.requestVirtualPayment + xpay）」链路，
- *      本次按需求方确认彻底替换为普通微信支付服务商模式（特约商户）：
- *      JSAPI 下单（POST /v3/pay/partner/transactions/jsapi）→ 前端 wx.requestPayment 拉起；
- *   2. 凭据（云函数环境变量，禁止写入代码/文档）：
- *      WP_SP_MCHID（服务商商户号）、WP_SUB_MCHID（特约商户号）、WP_SP_APPID（服务商绑定的 AppID）、
- *      WP_MCH_SERIAL_NO（商户 API 证书序列号）、WP_MCH_PRIVATE_KEY（商户 API 私钥 PEM，\n 用 \\n 转义）、
- *      WP_APIV3_KEY（APIv3 密钥 32 位）、WP_NOTIFY_URL（支付/退款回调通知地址，云开发 HTTP 访问服务）、
- *      WX_APPID（小程序 AppID）、WP_APPID_MODE（小程序与商户号的绑定层级：'sub'=特约商户绑定[默认]，'sp'=服务商绑定）；
- *   3. 请求签名：Authorization: WECHATPAY2-SHA256-RSA2048，
- *      签名串 = 'METHOD\nURL\n时间戳\n随机串\n请求体\n'，RSA-SHA256 商户私钥签名；
- *   4. 发货：以微信支付回调推送（payCallback 云函数，TRANSACTION.SUCCESS）为主，
- *      推送丢失由 queryOrder（/v3/pay/partner/transactions/out-trade-no/{单号} 查单）兜底补发货；
- *      发货前校验回调/查单金额与订单金额一致（防篡改）；
- *   5. 退款：POST /v3/refund/partner/refunds（全额退款），退款结果经回调（REFUND.*）与
- *      listOrders 顺带的退款单查询（GET /v3/refund/partner/refunds/out-refund-no/{单号}）双路同步；
- *   6. 会员档位仍以云端 members 集合为唯一权威，发货/退款均只按订单档位升降还原。
- * 价格说明：VIP 1990 分 / SVIP 2990 分（与 src/config/membership.ts 一致），
- *   测试期可经 WP_PRICE_VIP / WP_PRICE_SVIP 环境变量临时覆盖为 1 分；VIP 升级 SVIP 补差价 = 两档差额。 */
+ * 模式说明（v2.5.0）：需求方商户号为「普通商户（直连）」，无下属特约商户——按需求方确认由最初的
+ * 服务商模式（/v3/pay/partner/...）改为直连模式：
+ *   1. JSAPI 下单：POST /v3/pay/transactions/jsapi（appid + mchid + payer.openid，无 sp/sub 字段）；
+ *   2. 查单：GET /v3/pay/transactions/out-trade-no/{out_trade_no}?mchid=；
+ *   3. 退款：POST /v3/refund/domestic/refunds（全额退款）；退款单查询 GET /v3/refund/domestic/refunds/out-refund-no/{单号}；
+ *   4. 回调：与直连模式一致（payCallback 云函数，验签 + AES-256-GCM 解密），notify_url 为云开发 HTTP 访问服务地址；
+ *   5. 凭据（云函数环境变量，禁止写入代码/文档）：
+ *      WP_MCHID（直连商户号）、WP_MCH_SERIAL_NO（商户 API 证书序列号）、
+ *      WP_MCH_PRIVATE_KEY（商户 API 私钥 PEM，换行以 \\n 转义）、WP_APIV3_KEY（32 位）、
+ *      WP_NOTIFY_URL（回调地址）、WX_APPID（小程序 AppID）；
+ *   6. 请求签名：Authorization: WECHATPAY2-SHA256-RSA2048（五段式签名串，商户私钥 RSA-SHA256）；
+ *   7. 发货：以回调推送（TRANSACTION.SUCCESS）为主，推送丢失由 queryOrder 查单兜底补发货；
+ *      发货前校验金额与订单一致（防篡改）；会员档位以云端 members 集合为唯一权威。
+ * 价格说明：VIP 1990 分 / SVIP 2990 分（与 src/config/membership.ts 一致），测试期经 WP_PRICE_* 覆盖；
+ *   VIP 升级 SVIP 补差价 = 两档差额。 */
 const cloud = require('wx-server-sdk');
 const crypto = require('crypto');
 const https = require('https');
@@ -39,30 +35,36 @@ const TIERS = {
   svip: { label: 'SVIP', totalFee: Number(process.env.WP_PRICE_SVIP) || 2990 }
 };
 
-/** 服务商模式凭据（全部经云函数环境变量注入） */
-const SP_MCHID = process.env.WP_SP_MCHID || '';
-const SUB_MCHID = process.env.WP_SUB_MCHID || '';
-const SP_APPID = process.env.WP_SP_APPID || '';
-const MCH_SERIAL_NO = process.env.WP_MCH_SERIAL_NO || '';
-const APIV3_KEY = process.env.WP_APIV3_KEY || '';
-const NOTIFY_URL = process.env.WP_NOTIFY_URL || '';
-const APPID_MODE = (process.env.WP_APPID_MODE || 'sub').toLowerCase() === 'sp' ? 'sp' : 'sub';
-const MINI_APPID = process.env.WX_APPID || 'wx39b06c23f0c0b71e';
-/** 小程序 AppID 在当前绑定层级下对应的 appid（下单与 paySign 均使用它） */
-const PAY_APPID = APPID_MODE === 'sp' ? SP_APPID : MINI_APPID;
+/** 直连商户凭据（全部经云函数环境变量注入；统一 trim 防御粘贴首尾空格污染） */
+const MCHID = (process.env.WP_MCHID || '').trim();
+const MCH_SERIAL_NO = (process.env.WP_MCH_SERIAL_NO || '').trim();
+const APIV3_KEY = (process.env.WP_APIV3_KEY || '').trim();
+const NOTIFY_URL = (process.env.WP_NOTIFY_URL || '').trim();
+const MINI_APPID = (process.env.WX_APPID || 'wx39b06c23f0c0b71e').trim();
 
-/** 商户 API 私钥（PEM；环境变量中换行以 \\n 存放） */
+/** 商户 API 私钥（PEM；环境变量中换行以 \\n 存放）。
+ * 健壮解析：还原换行 → 清除 \r 与全部空白 → 提取 BEGIN/END 间 Base64（无标记则整体视为主体）
+ * → 仅保留 Base64 合法字符 → 按 64 字符/行重建标准 PEM。
+ * 误贴证书（apiclient_cert.pem）时抛出明确错误，避免笼统的 no start line。 */
 function merchantPrivateKey() {
   const raw = process.env.WP_MCH_PRIVATE_KEY || '';
   if (!raw) return '';
-  const pem = raw.replace(/\\n/g, '\n');
-  return pem.includes('-----BEGIN') ? pem : `-----BEGIN PRIVATE KEY-----\n${pem}\n-----END PRIVATE KEY-----`;
+  const text = raw.replace(/\\n/g, '\n').replace(/\r/g, '').trim();
+  if (/BEGIN CERTIFICATE/.test(text)) {
+    throw new Error(
+      'WP_MCH_PRIVATE_KEY_IS_CERT: 粘贴的是证书(apiclient_cert.pem)，请改为私钥(apiclient_key.pem)的内容'
+    );
+  }
+  const m = /-----BEGIN([^-]*)-----([\s\S]*?)-----END[^-]*-----/.exec(text);
+  const label = m && /RSA/.test(m[1]) ? 'RSA PRIVATE KEY' : 'PRIVATE KEY';
+  const b64 = (m ? m[2] : text).replace(/[^A-Za-z0-9+/=]/g, '');
+  if (!b64) return '';
+  const lines = b64.match(/.{1,64}/g) || [];
+  return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----`;
 }
 
 const REQUIRED_CONFIG = () => ({
-  spMchid: SP_MCHID,
-  subMchid: SUB_MCHID,
-  spAppid: SP_APPID,
+  mchid: MCHID,
   mchSerial: MCH_SERIAL_NO,
   privateKey: process.env.WP_MCH_PRIVATE_KEY || '',
   apiv3Key: APIV3_KEY,
@@ -96,7 +98,7 @@ function authHeader(method, canonicalUrl, body) {
   const signature = signRSA(message);
   return (
     'WECHATPAY2-SHA256-RSA2048 ' +
-    `mchid="${SP_MCHID}",nonce_str="${nonce}",timestamp="${timestamp}",serial_no="${MCH_SERIAL_NO}",signature="${signature}"`
+    `mchid="${MCHID}",nonce_str="${nonce}",timestamp="${timestamp}",serial_no="${MCH_SERIAL_NO}",signature="${signature}"`
   );
 }
 
@@ -156,7 +158,7 @@ const contextTier = async (openid) => {
 };
 
 /** 发货（订单置 paid + members 写入档位；幂等：订单已 paid 直接返回）
- * v2.5.0：发货前须由调用方完成金额校验（transaction.amount.total === order.totalFee） */
+ * 发货前须由调用方完成金额校验（transaction.amount.total === order.totalFee） */
 async function deliverOrder(order, transactionId) {
   if (order.status === 'paid') return { delivered: false };
   const now = Date.now();
@@ -191,12 +193,11 @@ async function deliverOrder(order, transactionId) {
   return { delivered: true };
 }
 
-/** 查单（官方 GET /v3/pay/partner/transactions/out-trade-no/{out_trade_no}?sp_mchid=&sub_mchid=）
+/** 查单（官方 GET /v3/pay/transactions/out-trade-no/{out_trade_no}?mchid=）
  * trade_state 枚举：SUCCESS 已支付 / REFUND 已退款 / NOTPAY 未支付 / CLOSED 已关闭 /
  * USERPAYING 用户支付中 / REVOKED 已撤销 / PAYERROR 支付失败 */
 async function queryWxPayOrder(outTradeNo) {
-  const query = `?sp_mchid=${encodeURIComponent(SP_MCHID)}&sub_mchid=${encodeURIComponent(SUB_MCHID)}`;
-  const path = `/v3/pay/partner/transactions/out-trade-no/${encodeURIComponent(outTradeNo)}${query}`;
+  const path = `/v3/pay/transactions/out-trade-no/${encodeURIComponent(outTradeNo)}?mchid=${encodeURIComponent(MCHID)}`;
   const { status, json, raw } = await mchRequest('GET', path);
   const state = json && json.trade_state ? String(json.trade_state).toUpperCase() : '';
   const paid = status === 200 && state === 'SUCCESS';
@@ -231,11 +232,10 @@ async function restoreMemberTier(openid) {
   return tier;
 }
 
-/** 退款单查询（官方 GET /v3/refund/partner/refunds/out-refund-no/{out_refund_no}?sub_mchid=&sp_mchid=）
+/** 退款单查询（官方 GET /v3/refund/domestic/refunds/out-refund-no/{out_refund_no}）
  * status 枚举：SUCCESS 退款成功 / PROCESSING 退款处理中 / ABNORMAL 退款异常 / CLOSED 退款关闭 */
 async function queryWxRefundOrder(outRefundNo) {
-  const query = `?sub_mchid=${encodeURIComponent(SUB_MCHID)}&sp_mchid=${encodeURIComponent(SP_MCHID)}`;
-  const path = `/v3/refund/partner/refunds/out-refund-no/${encodeURIComponent(outRefundNo)}${query}`;
+  const path = `/v3/refund/domestic/refunds/out-refund-no/${encodeURIComponent(outRefundNo)}`;
   const { status, json, raw } = await mchRequest('GET', path);
   const state = json && json.status ? String(json.status).toUpperCase() : '';
   console.info('[member] 退款单查询应答:', status, raw.slice(0, 400));
@@ -267,22 +267,19 @@ async function refreshRefundStatus(order) {
   }
 }
 
-/** 发起退款（官方 POST /v3/refund/partner/refunds；全额退款 refund = total） */
+/** 发起退款（官方 POST /v3/refund/domestic/refunds；全额退款 refund = total） */
 async function refundWxPayOrder(outTradeNo, totalFee, reasonText) {
-  // 退款单号：8–64 位、仅字母/数字/_/-
   const outRefundNo = `LDWR${Date.now()}${Math.floor(Math.random() * 1000)
     .toString()
     .padStart(3, '0')}`.slice(0, 64);
   const body = {
-    sp_mchid: SP_MCHID,
-    sub_mchid: SUB_MCHID,
     out_trade_no: outTradeNo,
     out_refund_no: outRefundNo,
     amount: { refund: totalFee, total: totalFee, currency: 'CNY' }
   };
   if (reasonText) body.reason = String(reasonText).slice(0, 80);
   if (NOTIFY_URL) body.notify_url = NOTIFY_URL;
-  const { status, json, raw } = await mchRequest('POST', '/v3/refund/partner/refunds', body);
+  const { status, json, raw } = await mchRequest('POST', '/v3/refund/domestic/refunds', body);
   console.info('[member] refund 应答:', status, raw.slice(0, 400));
   return { status, json, outRefundNo };
 }
@@ -295,11 +292,9 @@ exports.main = async (event = {}) => {
     const c = REQUIRED_CONFIG();
     return {
       code: 'OK',
-      channel: 'wechatpay-partner',
-      mode: APPID_MODE,
-      hasSpMchid: !!c.spMchid,
-      hasSubMchid: !!c.subMchid,
-      hasSpAppid: !!c.spAppid,
+      channel: 'wechatpay-direct',
+      mode: 'jsapi',
+      hasMchid: !!c.mchid,
       hasMchSerial: !!c.mchSerial,
       hasPrivateKey: !!c.privateKey,
       hasApiv3Key: !!c.apiv3Key,
@@ -319,14 +314,14 @@ exports.main = async (event = {}) => {
     return { code: 'OK', tier };
   }
 
-  // ---------- 服务商模式 JSAPI 下单：返回 wx.requestPayment 拉起参数 ----------
+  // ---------- 直连模式 JSAPI 下单：返回 wx.requestPayment 拉起参数 ----------
   if (action === 'createOrder') {
     const tier = event.tier;
     if (!TIERS[tier]) {
       return { code: 'BAD_PARAM', message: '无效的会员档位' };
     }
     if (!isConfigured()) {
-      console.error('[member] 服务商模式凭据缺失：', JSON.stringify(REQUIRED_CONFIG()).replace(/:"[^"]+"/g, ':"***"'));
+      console.error('[member] 直连支付凭据缺失：', JSON.stringify(REQUIRED_CONFIG()).replace(/:"[^"]+"/g, ':"***"'));
       return { code: 'NOT_CONFIGURED', message: '支付能力开通配置中，请稍后再试' };
     }
     // 已开通同档位或更高档位：无需重复购买（SVIP 为最高档）
@@ -340,6 +335,14 @@ exports.main = async (event = {}) => {
     // v2.2.0 起：VIP 升级 SVIP 仅补差价（升级单金额 = SVIP 价 − VIP 价，权益直接覆盖）
     const isUpgrade = tier === 'svip' && current === 'vip';
     const totalFee = isUpgrade ? TIERS.svip.totalFee - TIERS.vip.totalFee : TIERS[tier].totalFee;
+    // 金额守卫：amount.total 须为整数分（环境变量误填「元」小数时给出明确提示，而非微信侧晦涩报错）
+    if (!Number.isInteger(totalFee) || totalFee < 1) {
+      console.error('[member] 价格配置非法:', tier, totalFee);
+      return {
+        code: 'BAD_PARAM',
+        message: `价格配置错误（${tier} = ${totalFee}）：WP_PRICE_VIP / WP_PRICE_SVIP 单位为「分」且须为整数，如 0.1 元填 10`,
+      };
+    }
     // 业务单号：8–32 位、仅字母/数字/_/-、不以下划线开头（官方要求）
     const outTradeNo = `LDW${Date.now()}${Math.floor(Math.random() * 1000)
       .toString()
@@ -364,27 +367,34 @@ exports.main = async (event = {}) => {
       console.error('[member] 订单登记失败：', e.message);
       return { code: 'DB_ERROR', message: '订单登记失败' };
     }
-    // JSAPI 下单（服务商模式）：sub_appid 仅在「小程序 AppID 绑定特约商户」时携带
+    // JSAPI 下单（直连模式）：appid = 小程序 AppID，openid = 当前用户
     const orderBody = {
-      sp_appid: SP_APPID,
-      sp_mchid: SP_MCHID,
-      sub_mchid: SUB_MCHID,
+      appid: MINI_APPID,
+      mchid: MCHID,
       description: `老登衣柜会员${isUpgrade ? '升级补差价' : ''}`,
       out_trade_no: outTradeNo,
       notify_url: NOTIFY_URL,
       amount: { total: totalFee, currency: 'CNY' },
-      attach: JSON.stringify({ tier, openid: OPENID, upgrade: isUpgrade })
+      attach: JSON.stringify({ tier, openid: OPENID, upgrade: isUpgrade }),
+      payer: { openid: OPENID }
     };
-    if (APPID_MODE === 'sub') {
-      orderBody.sub_appid = MINI_APPID;
-      orderBody.payer = { sub_openid: OPENID };
-    } else {
-      orderBody.payer = { sp_openid: OPENID };
-    }
     try {
-      const { status, json } = await mchRequest('POST', '/v3/pay/partner/transactions/jsapi', orderBody);
+      const { status, json } = await mchRequest('POST', '/v3/pay/transactions/jsapi', orderBody);
       if (status !== 200 || !json || !json.prepay_id) {
-        console.error('[member] JSAPI 下单失败:', status, JSON.stringify(json || {}).slice(0, 400));
+        console.error(
+          '[member] JSAPI 下单失败:',
+          status,
+          JSON.stringify(json || {}).slice(0, 400),
+          '| 请求体摘要:',
+          JSON.stringify({
+            appid: orderBody.appid,
+            mchid: orderBody.mchid,
+            payer: orderBody.payer,
+            notify_url: orderBody.notify_url,
+            out_trade_no: orderBody.out_trade_no,
+            amount: orderBody.amount
+          })
+        );
         return {
           code: 'PAY_ERROR',
           orderId,
@@ -396,7 +406,7 @@ exports.main = async (event = {}) => {
       const timeStamp = String(Math.floor(Date.now() / 1000));
       const nonceStr = randStr(32);
       const packageVal = `prepay_id=${json.prepay_id}`;
-      const paySign = signRSA(`${PAY_APPID}\n${timeStamp}\n${nonceStr}\n${packageVal}\n`);
+      const paySign = signRSA(`${MINI_APPID}\n${timeStamp}\n${nonceStr}\n${packageVal}\n`);
       return {
         code: 'OK',
         orderId,
@@ -404,7 +414,7 @@ exports.main = async (event = {}) => {
       };
     } catch (e) {
       console.error('[member] 下单请求异常：', e.message);
-      return { code: 'PAY_ERROR', orderId, message: '下单请求异常，请稍后重试' };
+      return { code: 'PAY_ERROR', orderId, message: '下单请求异常，请稍后重试', provider: { error: String(e.message || e).slice(0, 200) } };
     }
   }
 
@@ -573,7 +583,7 @@ exports.main = async (event = {}) => {
       console.error('[member] 退款前查单失败：', e.message);
       return { code: 'QUERY_ERROR', message: '退款初始化失败，请稍后重试' };
     }
-    // 发起退款任务（HTTP 200 受理；重复退款单号/已在退款中会返回 4xx 错误码）
+    // 发起退款任务（HTTP 200 受理）
     try {
       const { status, json, outRefundNo } = await refundWxPayOrder(order.outTradeNo, totalFee, reason);
       if (status === 200 && json) {

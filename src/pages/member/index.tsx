@@ -59,14 +59,17 @@ const MemberPage: React.FC = () => {
   /** 金额展示：分 → 元 */
   const fenToYuan = (fen: number): string => `¥${(Number(fen || 0) / 100).toFixed(2)}`;
 
-  // 支付成功后轮询云端档位生效（发货推送写入 members 可能有秒级延迟，最多 5 次 × 1.5s）
-  // v2.1.8：携带最低档位门槛——已开通 VIP 后购买 SVIP 时，必须等到 svip 生效才算成功，
-  // 不能把已有的 vip 误判为本次开通成功（此前该竞态导致 SVIP 支付后被误报「VIP 开通成功」
-  // 并误清自愈单号，订单永久失去补发货机会）
+  /** 档位门槛：v2.1.8 引入——已开通 VIP 后购买 SVIP 时，必须等到 svip 生效才算成功，
+   * 不能把已有的 vip 误判为本次开通成功 */
   const TIER_RANK: Record<MemberTier, number> = { free: 0, vip: 1, svip: 2 };
-  const pollMemberTier = async (minRank = 1): Promise<MemberTier | ''> => {
-    for (let i = 0; i < 5; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+
+  /** v2.5.0 修复：支付成功后确认档位自动生效——30 秒内每 3 秒查一次云端档位，
+   * 每隔一轮触发一次服务端查单（回调推送延迟/丢失时由查单补发货，发货后下一轮即可读到新档位）。
+   * 此前仅「5×1.5s 轮询 + 单次兜底查单」：回调失败且单次查单恰逢支付状态同步延迟时，
+   * 会落入超时弹窗、须重进页面靠自愈补单（表现为付款后不自动刷新成 VIP）。 */
+  const confirmTierActivation = async (minRank: number, orderId: string): Promise<MemberTier | ''> => {
+    for (let i = 0; i < 10; i++) {
+      if (i > 0) await new Promise((resolve) => setTimeout(resolve, 3000));
       try {
         const res = await callMember('getMember');
         if (res && res.code === 'OK' && res.tier && TIER_RANK[res.tier] >= minRank) {
@@ -74,6 +77,9 @@ const MemberPage: React.FC = () => {
         }
       } catch (e) {
         // 网络波动：继续重试
+      }
+      if (i % 2 === 1 && orderId) {
+        await reconcileOrder(orderId);
       }
     }
     return '';
@@ -111,7 +117,8 @@ const MemberPage: React.FC = () => {
       const diag = await reconcileOrder(stored);
       if (diag && diag.code === 'OK') {
         const orderTier = String(diag.tier || '') as MemberTier;
-        const tier = await pollMemberTier(TIER_RANK[orderTier] || 1);
+        // 查单确认已支付且补发货完成后，按订单档位门槛确认生效（首查即时返回，不会长时间等待）
+        const tier = await confirmTierActivation(TIER_RANK[orderTier] || 1, stored);
         if (tier) {
           try {
             Taro.removeStorageSync(LAST_PAY_ORDER_KEY);
@@ -128,8 +135,8 @@ const MemberPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // v2.5.0：服务商模式 JSAPI 下单 → wx.requestPayment 拉起 → 轮询档位生效（回调推送为主）
-  // → 未生效时查单补发（兜底）→ 再轮询
+  // v2.5.0：直连模式 JSAPI 下单 → wx.requestPayment 拉起 → 持续轮询+查单交替确认档位生效
+  // （回调推送为主、查单补发兜底，30 秒窗口内自动生效，无需手动刷新）
   const handlePay = async (tier: 'vip' | 'svip') => {
     if (payingTier) return;
     if (!CLOUD_READY) {
@@ -198,18 +205,9 @@ const MemberPage: React.FC = () => {
       }
       return;
     }
-    // 支付成功：确认云端档位生效（回调推送为主）；未生效则查单补发后再轮询一次
-    // v2.1.8：轮询与查单均以本次购买档位为最低门槛（购买 SVIP 须等到 svip 生效）
-    const minRank = tier === 'svip' ? 2 : 1;
+    // 支付成功：30 秒窗口内轮询+查单交替确认档位生效（回调推送为主、查单补发兜底）
     Taro.showLoading({ title: '开通确认中…', mask: true });
-    let newTier = await pollMemberTier(minRank);
-    let diag: Record<string, unknown> | null = null;
-    if (!newTier && orderId) {
-      diag = await reconcileOrder(orderId);
-      if (diag && diag.code === 'OK') {
-        newTier = await pollMemberTier(minRank);
-      }
-    }
+    const newTier = await confirmTierActivation(tier === 'svip' ? 2 : 1, orderId);
     Taro.hideLoading();
     setPayingTier('');
     if (newTier) {
@@ -221,15 +219,10 @@ const MemberPage: React.FC = () => {
       setMemberTier(newTier);
       Taro.showToast({ title: `${TIERS[newTier].label} 开通成功`, icon: 'success', duration: 2000 });
     } else {
-      // v2.1.5：超时时提示兜底查单结果，便于定位（回调是否到达/查单失败原因）
-      const provider = (diag && (diag.provider as Record<string, unknown>)) || null;
+      // 30 秒窗口仍未生效（回调与查单均未完成）：提示稍后重进页面（自愈机制兜底）
       Taro.showModal({
         title: '支付完成，开通确认中',
-        content:
-          `档位生效确认超时，已记录订单（重进本页将自动补单）。` +
-          (provider
-            ? `查单应答：tradeState=${diag?.tradeState ?? '-'} ${(provider.tradeStateDesc as string) || ''}`.slice(0, 300)
-            : '兜底查单未返回结果，请稍后重进本页。'),
+        content: '档位生效确认超时，已记录订单（重进本页将自动补单）；通常数秒内即可生效，请稍后重进本页查看。',
         showCancel: false,
         confirmText: '知道了'
       });

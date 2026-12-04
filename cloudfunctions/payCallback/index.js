@@ -1,4 +1,5 @@
-/** 微信支付「服务商模式」回调通知云函数（v2.5.0 重写）
+/** 微信支付「直连商户模式」回调通知云函数（v2.5.0 重写；v2.5.0 后期由服务商模式改为直连模式——
+ * 验签/解密/事件处理两种模式完全一致，仅 member 下单侧接口不同）
  * 接入方式：微信云开发「HTTP 访问服务」（云接入）将本函数暴露为 HTTPS 端点，
  * 地址经 member 云函数环境变量 WP_NOTIFY_URL 注入（下单 notify_url / 退款 notify_url 共用）。
  * 官方规范（APIv3 回调通知）：
@@ -22,12 +23,29 @@ cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 const db = cloud.database();
 const RANK = { free: 0, vip: 1, svip: 2 };
 
-/** 微信支付公钥（环境变量注入，PEM，\n 用 \\n 转义；公钥 ID 形如 PUB_KEY_ID_xxx） */
+/** 微信支付公钥（环境变量注入，PEM，\n 用 \\n 转义；公钥 ID 形如 PUB_KEY_ID_xxx）。
+ * 健壮解析：还原换行 → 清除 \r 与全部空白 → 提取 BEGIN/END 间 Base64（无标记则整体视为主体）
+ * → 仅保留 Base64 合法字符 → 按 64 字符/行重建标准 PEM（与 member 私钥解析同方案）。
+ * 误贴私钥/证书时抛出明确错误，避免笼统的 no start line。 */
 function platformPublicKey() {
   const raw = process.env.WP_PLATFORM_PUBLIC_KEY || '';
   if (!raw) return '';
-  const pem = raw.replace(/\\n/g, '\n');
-  return pem.includes('-----BEGIN') ? pem : `-----BEGIN PUBLIC KEY-----\n${pem}\n-----END PUBLIC KEY-----`;
+  const text = raw.replace(/\\n/g, '\n').replace(/\r/g, '').trim();
+  if (/BEGIN (RSA )?PRIVATE KEY/.test(text)) {
+    throw new Error(
+      'WP_PLATFORM_PUBLIC_KEY_IS_PRIVATE: 粘贴的是私钥，请改为商户平台「微信支付公钥」页面的公钥内容'
+    );
+  }
+  if (/BEGIN CERTIFICATE/.test(text)) {
+    throw new Error(
+      'WP_PLATFORM_PUBLIC_KEY_IS_CERT: 粘贴的是证书，请改为商户平台「API 安全 → 微信支付公钥」页面的公钥内容'
+    );
+  }
+  const m = /-----BEGIN([^-]*)-----([\s\S]*?)-----END[^-]*-----/.exec(text);
+  const b64 = (m ? m[2] : text).replace(/[^A-Za-z0-9+/=]/g, '');
+  if (!b64) return '';
+  const lines = b64.match(/.{1,64}/g) || [];
+  return `-----BEGIN PUBLIC KEY-----\n${lines.join('\n')}\n-----END PUBLIC KEY-----`;
 }
 
 /** 大小写不敏感取请求头 */

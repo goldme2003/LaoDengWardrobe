@@ -3,10 +3,11 @@
  * 与云函数环境变量无关——此处为前端打包期开关，控制对应功能的入口与展示。 */
 export const FEATURES = {
   /**
-   * 支付功能总开关——v2.5.0 恢复为微信支付「服务商模式」（特约商户）：
-   * member.createOrder（APIv3 JSAPI 下单）→ wx.requestPayment 拉起 → 回调发货/查单兜底 → 售后退款。
-   * 前提：服务商/特约商户签约完成、云函数凭据（WP_SP_MCHID / WP_SUB_MCHID / WP_MCH_SERIAL_NO /
-   * WP_MCH_PRIVATE_KEY / WP_APIV3_KEY / WP_NOTIFY_URL / WP_SP_APPID）配置完成、payCallback 已挂 HTTP 访问服务；
+   * 支付功能总开关——v2.5.0 微信支付「直连商户模式」（普通商户）：
+   * member.createOrder（APIv3 JSAPI 下单 /v3/pay/transactions/jsapi）→ wx.requestPayment 拉起
+   * → 回调发货/查单兜底 → 售后退款。
+   * 前提：商户号签约完成、云函数凭据（WP_MCHID / WP_MCH_SERIAL_NO / WP_MCH_PRIVATE_KEY /
+   * WP_APIV3_KEY / WP_NOTIFY_URL）配置完成、payCallback 已挂 HTTP 访问服务；
    * 未配置时云端返回 NOT_CONFIGURED，页面按钮降级为「暂未开放」。
    */
   paymentEnabled: true,
