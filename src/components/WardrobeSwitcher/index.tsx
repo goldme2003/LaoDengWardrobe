@@ -14,7 +14,7 @@ interface Props {
 const WardrobeSwitcher: React.FC<Props> = ({ wardrobes, currentId, onSelect, onManage }) => {
   return (
     <View className={styles.wrap}>
-      <ScrollView scrollX enhanced showScrollView={false} className={styles.scroll}>
+      <ScrollView scrollX enhanced showScrollbar={false} className={styles.scroll}>
         <View className={styles.inner}>
           {wardrobes.map((w) => {
             const active = w.id === currentId;

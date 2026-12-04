@@ -796,7 +796,7 @@ const AddItemPage: React.FC = () => {
             <Text className={styles.purchaseLabel}>购入时间</Text>
             <Picker
               mode='date'
-              value={purchaseDate || undefined}
+              value={purchaseDate}
               onChange={(e) => setPurchaseDate(e.detail.value)}
             >
               <View className={styles.purchasePickerRow}>

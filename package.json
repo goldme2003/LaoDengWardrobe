@@ -1,6 +1,6 @@
 {
   "name": "laodeng-wardrobe",
-  "version": "2.3.4",
+  "version": "2.3.6",
   "private": true,
   "description": "老登衣柜：个人衣物管理微信小程序，支持多衣橱分类、着装日记与明日穿搭推荐。",
   "templateInfo": {
@@ -10,6 +10,7 @@
     "framework": "React"
   },
   "scripts": {
+    "test": "node --test tests/regression.test.js",
     "build:weapp": "taro build --type weapp",
     "build:swan": "taro build --type swan",
     "build:alipay": "taro build --type alipay",
