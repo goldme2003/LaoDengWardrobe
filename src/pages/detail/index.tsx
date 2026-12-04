@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { View, Text, Swiper, SwiperItem, Image } from '@tarojs/components';
-import Taro, { useRouter, useDidShow } from '@tarojs/taro';
+import Taro, { useRouter } from '@tarojs/taro';
 import { useWardrobeStore } from '@/store/useWardrobeStore';
 import { COLOR_HEX_MAP, themeVarsOf } from '@/data/presets';
 import { formatDateTime } from '@/utils/format';
@@ -14,12 +14,6 @@ const DetailItemPage: React.FC = () => {
   const items = useWardrobeStore((s) => s.items);
   const toggleFavorite = useWardrobeStore((s) => s.toggleFavorite);
   const deleteItem = useWardrobeStore((s) => s.deleteItem);
-
-  // 从编辑页返回时刷新（useDidShow 中递增 tick 触发重渲染）
-  const [tick, setTick] = React.useState(0);
-  useDidShow(() => {
-    setTick((t) => t + 1);
-  });
 
   const item = useMemo(() => items.find((it) => it.id === id), [items, id]);
 

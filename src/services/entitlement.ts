@@ -1,104 +1,15 @@
-/** F-19 会员权益配置（v1.9.0）
- * 三档会员：普通（free，免费）/ VIP / SVIP；VIP 与 SVIP 仅功能与价格不同，
- * 均为一次性买断（无月/季/年卡等基于时间的价格）。
- * 本文件为权益的唯一定义处：门控、会员中心页、额度计数均从这里取值。
- * 定价为占位值（支付未开通），上线前由需求方最终确认。 */
+/** F-19 会员权益逻辑（v2.3.0）
+ * 三档会员的参数配置已抽至 src/config/membership.ts（唯一定义处：门控、会员中心页、额度计数均从那里取值；
+ * 调整会员策略 / 新增权益项请改配置文件）。本文件保留权益的用量计数与额度判定逻辑，
+ * 并从配置文件转发类型与档位定义（历史导入路径不变）。 */
+import { MemberTier } from '@/config/membership';
 
-export type MemberTier = 'free' | 'vip' | 'svip';
+// 配置转发（保持既有导入路径兼容）：类型走 export type，值走普通导出
+export type { MemberTier, WeatherLevel, TierConfig } from '@/config/membership';
+export { TIERS, TIER_ORDER, tierOf, weatherLevelLabel, BENEFIT_ROWS } from '@/config/membership';
+import { tierOf } from '@/config/membership';
 
-/** 天气穿搭推荐档位：精简（本地规则引擎单套）/ 中间（混元生成）/ 综合（混元按全衣橱综合推荐） */
-export type WeatherLevel = 'basic' | 'plus' | 'full';
-
-export interface TierConfig {
-  id: MemberTier;
-  label: string;
-  /** 一次性买断价（元）；null = 免费 */
-  price: number | null;
-  /** 衣橱数量上限（v1.19.1：VIP 3 个 / SVIP 8 个） */
-  wardrobes: number;
-  /** 服装批量导入/批量添加（次/月），0 = 无，null = 无限次（v1.19.1：SVIP 无限次；v1.11.0 已上线：单次批量任务 = 1 次，写 memberUsage.batchImportUsed） */
-  batchImportPerMonth: number | null;
-  /** 当季推荐图组（张/天）：普通 0（不生图，展示本地示例）/ VIP 1 / SVIP 2（v1.13.1 调整；v1.14.0 起为每日可生成张数——点击风格或自定义风格后按张生成） */
-  seasonalPerDay: number;
-  /** 天气穿搭推荐档位 */
-  weatherLevel: WeatherLevel;
-  /** 出差推荐（次/月），0 = 无，null = 无限次（v1.19.1：VIP 调整为 2 次/月） */
-  tripPerMonth: number | null;
-  /** 时尚穿搭推荐（次/月），0 = 无，null = 无限次（功能待开发，仅登记权益；v1.19.1：VIP 2 次/月、SVIP 5 次/月） */
-  fashionPerMonth: number | null;
-  /** 云同步：local = 本地存储，cloud = 云端（v1.15.0 M1 已落地同步链路） */
-  cloudSync: 'local' | 'cloud';
-  /** v1.15.0（R-5）：照片云容量（MB，仅衣物/日记照片）；0 = 无云同步 */
-  photoQuotaMB: number;
-  /** v1.15.0（R-5）：可同步衣橱数；null = 不限（SVIP 全部），0 = 无云同步（v1.19.1：VIP 3 个） */
-  maxSyncWardrobes: number | null;
-  /** v1.10.0：明日穿搭推荐每日可生成套数（生成后当天缓存，次日重新生成；套数用尽只展示缓存；v1.19.1：普通版 0 套） */
-  dailyOutfits: number;
-}
-
-export const TIERS: Record<MemberTier, TierConfig> = {
-  free: {
-    id: 'free',
-    label: '普通版',
-    price: null,
-    wardrobes: 1,
-    batchImportPerMonth: 0,
-    seasonalPerDay: 0,
-    weatherLevel: 'basic',
-    tripPerMonth: 0,
-    fashionPerMonth: 0,
-    cloudSync: 'local',
-    photoQuotaMB: 0,
-    maxSyncWardrobes: 0,
-    dailyOutfits: 0 // v1.19.1：普通版不提供明日推荐生成
-  },
-  vip: {
-    id: 'vip',
-    label: 'VIP',
-    price: 19.9,
-    wardrobes: 3,
-    batchImportPerMonth: 5,
-    seasonalPerDay: 1,
-    weatherLevel: 'plus',
-    tripPerMonth: 2,
-    fashionPerMonth: 2,
-    cloudSync: 'cloud',
-    photoQuotaMB: 500,
-    maxSyncWardrobes: 3,
-    dailyOutfits: 2
-  },
-  svip: {
-    id: 'svip',
-    label: 'SVIP',
-    price: 29.9,
-    wardrobes: 8,
-    batchImportPerMonth: null, // v1.19.1：SVIP 批量导入无限次
-    seasonalPerDay: 2,
-    weatherLevel: 'full',
-    tripPerMonth: null,
-    fashionPerMonth: 5,
-    cloudSync: 'cloud',
-    photoQuotaMB: 2048,
-    maxSyncWardrobes: null,
-    dailyOutfits: 5
-  }
-};
-
-export const TIER_ORDER: MemberTier[] = ['free', 'vip', 'svip'];
-
-/** v1.15.0（R-5）：同步冲突副本统一保留天数（设计方案 §6，过期清理在 M3 落地） */
 export const CONFLICT_RETENTION_DAYS = 30;
-
-export const tierOf = (tier: MemberTier | undefined | ''): TierConfig =>
-  TIERS[tier || 'free'] || TIERS.free;
-
-/** v1.10.0：推荐档位文案修正——VIP 档不再称「中间档」；
- * 普通版 = 按性别/年龄/明日天气的精简推荐；VIP = AI 详细推荐；SVIP = 综合全衣橱深度推荐 */
-export const weatherLevelLabel: Record<WeatherLevel, string> = {
-  basic: '精简推荐',
-  plus: 'AI 详细推荐',
-  full: '综合衣橱深度推荐'
-};
 
 /** 会员权益计数（按天/按月窗口滚动重置） */
 export interface MemberUsage {
@@ -167,8 +78,7 @@ export const tripQuota = (
   return { kind: 'counted', limit: v };
 };
 
-/** v1.11.0：批量添加（批量导入）额度状态——blocked = 无权益（普通版），counted = 按月限次，
- * unlimited = 无限次（v1.19.1：SVIP） */
+/** 批量添加（批量导入）额度状态——blocked = 无权益（普通版），counted = 按月限次，unlimited = 无限次（SVIP） */
 export const batchImportQuota = (
   tier: MemberTier
 ): { kind: 'blocked' | 'counted' | 'unlimited'; limit: number } => {
@@ -178,10 +88,10 @@ export const batchImportQuota = (
   return { kind: 'counted', limit: v };
 };
 
-/** v1.11.0（重点变更）：衣物属性自动识别为 VIP 及以上专属能力，普通版不自动识别 */
+/** 衣物属性自动识别为 VIP 及以上专属能力，普通版不自动识别 */
 export const canAutoRecognize = (tier: MemberTier): boolean => tier === 'vip' || tier === 'svip';
 
-/** v1.10.0：明日穿搭推荐单套缓存条目（当天有效，次日清空重新生成） */
+/** 明日穿搭推荐单套缓存条目（当天有效，次日清空重新生成） */
 export interface DailyOutfitEntry {
   id: string;
   scene: string;
@@ -192,7 +102,7 @@ export interface DailyOutfitEntry {
   source: 'hunyuan' | 'fallback';
 }
 
-/** v1.10.0：明日推荐当天缓存（key = 衣橱id），day 与当日不符视为过期（空列表） */
+/** 明日推荐当天缓存（key = 衣橱id），day 与当日不符视为过期（空列表） */
 export interface DailyOutfitCache {
   day: string;
   list: DailyOutfitEntry[];

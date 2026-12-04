@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, Input } from '@tarojs/components';
 import Taro from '@tarojs/taro';
 import { weatherIcon } from '@/data/presets';
@@ -19,6 +19,9 @@ interface Props {
   activeCity: string;
   /** v1.8.0（F-17）：当前城市是否来自自动定位（当地模式下在城市名旁显示 📍） */
   located?: boolean;
+  /** v2.3.3：外部请求打开城市选择面板的信号（每次自增触发一次弹层）——
+   * 点击「出差天气」后由主页在配额校验通过时递增，实现「先选目的地再查天气推荐」 */
+  tripSheetSignal?: number;
   onSelectCity: (city: string) => void;
   onRetry: () => void;
 }
@@ -34,6 +37,7 @@ const WeatherCard: React.FC<Props> = ({
   onSwitchMode,
   activeCity,
   located,
+  tripSheetSignal,
   onSelectCity,
   onRetry
 }) => {
@@ -44,6 +48,13 @@ const WeatherCard: React.FC<Props> = ({
     setCityDraft('');
     setSheetOpen(true);
   };
+
+  // v2.3.3：外部信号（点击「出差天气」后）自动弹出城市选择面板
+  useEffect(() => {
+    if (tripSheetSignal) openSheet();
+    // 仅响应外部递增信号
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tripSheetSignal]);
   const pick = (city: string) => {
     setSheetOpen(false);
     setCityDraft('');
@@ -124,6 +135,14 @@ const WeatherCard: React.FC<Props> = ({
               </View>
             ))}
           </View>
+        </View>
+      )}
+
+      {/* v2.3.3：出差模式未选定目的地时的引导态（点击「出差天气」先弹城市选择，此处兜底重开面板） */}
+      {isTrip && !weather && !loading && !failed && (
+        <View className={styles.tripEmpty} onClick={openSheet}>
+          <Text className={styles.tripEmptyText}>请选择出差城市，按目的地天气推荐携带穿搭</Text>
+          <Text className={styles.tripEmptyBtn}>选择城市 ▾</Text>
         </View>
       )}
 

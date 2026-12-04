@@ -50,7 +50,7 @@ const CloudSyncPage: React.FC = () => {
         // v1.19.0：单端互踢——账号在其他设备登录，本机暂停云同步（本地数据保留）
         return { dot: '#e6a23c', text: '账号已在其他设备登录，本机已暂停云同步（点「立即同步」重新接管）' };
       case 'pending':
-        return { dot: '#e6a23c', text: '有变更待上行（稍后自动同步）' };
+        return { dot: '#e6a23c', text: '有变更待上行（点「立即同步」按策略上传）' };
       case 'ready':
         return { dot: '#67c23a', text: time ? `已同步 ${time}` : '已连接云端' };
       case 'error':
@@ -87,7 +87,8 @@ const CloudSyncPage: React.FC = () => {
     Taro.showLoading({ title: '同步中…', mask: true });
     const ok = await syncNow();
     Taro.hideLoading();
-    Taro.showToast({ title: ok ? '同步完成' : '同步未完成，请稍后重试', icon: 'none' });
+    // 成功结果由 syncNow 按所选策略给出提示（智能合并/云端覆盖/本机覆盖），此处仅失败兜底
+    if (!ok) Taro.showToast({ title: '同步未完成，请稍后重试', icon: 'none' });
   };
 
   const handleExport = async () => {
@@ -101,7 +102,7 @@ const CloudSyncPage: React.FC = () => {
   const handleDeleteCloud = () => {
     Taro.showModal({
       title: '清空云存储数据',
-      content: '将删除云端保存的衣橱/衣物/日记等同步数据（30 天宽限期内登录可恢复），本机数据不受影响。确定清空？',
+      content: '将删除云端保存的衣橱/衣物/日记等同步数据，本机数据不受影响；清空后云端保持为空，如需重新上传请点「立即同步」。确定清空？',
       confirmText: '清空',
       confirmColor: '#c0392b',
       success: async (res) => {
@@ -161,8 +162,8 @@ const CloudSyncPage: React.FC = () => {
             <Text className={styles.entryTitle}>云同步</Text>
             <Text className={styles.entryDesc}>
               {memberTier === 'free'
-                ? 'VIP/SVIP 权益：换设备不丢数据，登录后自动合并云端与本机数据'
-                : '开启后衣物、日记等数据自动同步云端；关闭后仅保存在本机'}
+                ? 'VIP/SVIP 权益：换设备不丢数据，登录后云端有新数据会提示是否同步'
+                : '开启后可手动同步云端数据（点「立即同步」选择策略）；运行期间不自动同步'}
             </Text>
           </View>
           {memberTier === 'free' ? (

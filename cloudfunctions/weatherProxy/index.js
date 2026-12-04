@@ -104,7 +104,7 @@ function getJson(hostname, path, headers) {
   });
 }
 
-/** 逆地理：坐标 → 城市名 */
+/** 逆地理：坐标 → 城市名（腾讯位置服务主链路） */
 async function reverseCity(lat, lon) {
   const key = process.env.TENCENT_MAP_KEY;
   if (!key) throw new Error('MISSING_SECRET: TENCENT_MAP_KEY');
@@ -116,6 +116,27 @@ async function reverseCity(lat, lon) {
   const comp = (res.result && res.result.address_component) || {};
   const city = comp.city || comp.province || '';
   if (!city) throw new Error('MAP_EMPTY_CITY');
+  return city.replace(/市$/, '');
+}
+
+// v2.3.7：华风爱科 GeoPosition 逆地理兜底（腾讯 LBS 未开通/配额耗尽/异常时启用）；
+// 文档 https://platform.weathercn.com/doc/api/location-search.html —— GeoPosition 查询，
+// q = 纬度,经度（GCJ-02 兼容），返回 LocalizedName（区县级）与 ParentCity（地级市）。
+async function reverseCityWeatherCn(lat, lon) {
+  const key = process.env.WEATHERCN_KEY;
+  if (!key) throw new Error('MISSING_SECRET: WEATHERCN_KEY');
+  const q = `${Number(lat).toFixed(3)},${Number(lon).toFixed(3)}`;
+  const res = await getJson(
+    WEATHERCN_HOST,
+    `/locations/v1/cities/geoposition/search.json?apikey=${key}&q=${encodeURIComponent(q)}&language=zh-cn`
+  );
+  if (!res || !res.Key) throw new Error(`WEATHERCN_GEO_EMPTY`);
+  const city =
+    (res.ParentCity && res.ParentCity.LocalizedName) ||
+    (res.AdministrativeArea && res.AdministrativeArea.LocalizedName) ||
+    res.LocalizedName ||
+    '';
+  if (!city) throw new Error('WEATHERCN_GEO_EMPTY_CITY');
   return city.replace(/市$/, '');
 }
 
@@ -324,16 +345,34 @@ exports.main = async (event = {}) => {
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
       return { code: 'BAD_PARAM', message: '缺少有效 lat/lon' };
     }
-    try {
-      const city = await reverseCity(lat, lon);
-      return { code: 'OK', data: { city } };
-    } catch (e) {
-      if (/MISSING_SECRET/.test(e.message)) {
-        return { code: 'NOT_CONFIGURED', message: '未配置 TENCENT_MAP_KEY', detail: e.message };
+    const errors = [];
+    // 链路 1：腾讯位置服务（主）
+    if (process.env.TENCENT_MAP_KEY) {
+      try {
+        const city = await reverseCity(lat, lon);
+        return { code: 'OK', data: { city }, source: 'tencent-lbs' };
+      } catch (e) {
+        errors.push(`tencent:${e.message}`);
+        console.error('[weatherProxy] 腾讯逆地理失败，降级华风爱科：', e.message);
       }
-      console.error('[weatherProxy] 逆地理失败：', e.message);
-      return { code: 'WEATHER_UNAVAILABLE', message: '定位解析失败', detail: e.message };
+    } else {
+      errors.push('tencent:MISSING_SECRET: TENCENT_MAP_KEY');
     }
+    // 链路 2：华风爱科 GeoPosition（v2.3.7 兜底，复用 WEATHERCN_KEY）
+    if (process.env.WEATHERCN_KEY) {
+      try {
+        const city = await reverseCityWeatherCn(lat, lon);
+        return { code: 'OK', data: { city }, source: 'weathercn-geo' };
+      } catch (e) {
+        errors.push(`weathercn:${e.message}`);
+        console.error('[weatherProxy] 华风爱科逆地理失败：', e.message);
+      }
+    }
+    return {
+      code: 'WEATHER_UNAVAILABLE',
+      message: '定位解析失败',
+      detail: errors.join(' | ')
+    };
   }
 
   if (action !== 'weather') {

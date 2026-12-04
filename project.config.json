@@ -3,7 +3,7 @@
   "cloudfunctionRoot": "cloudfunctions/",
   "projectname": "laodeng-wardrobe",
   "description": "老登衣柜：个人衣物管理微信小程序",
-  "appid": "wxe42fe1ecc2645be1",
+  "appid": "wx39b06c23f0c0b71e",
   "setting": {
     "urlCheck": true,
     "es6": true,

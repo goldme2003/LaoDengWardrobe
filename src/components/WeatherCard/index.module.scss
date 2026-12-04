@@ -279,3 +279,27 @@
   font-size: $font-size-xs;
   color: $color-text-tertiary;
 }
+
+// ---------- v2.3.3：出差模式未选目的地的引导态 ----------
+.tripEmpty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20rpx 8rpx;
+}
+
+.tripEmptyText {
+  font-size: $font-size-sm;
+  color: $color-text-secondary;
+  flex: 1;
+  margin-right: $spacing-sm;
+}
+
+.tripEmptyBtn {
+  font-size: $font-size-sm;
+  color: #fff;
+  background: var(--w-weather-accent, #2f6f5e);
+  border-radius: $radius-round;
+  padding: 10rpx 24rpx;
+  flex-shrink: 0;
+}

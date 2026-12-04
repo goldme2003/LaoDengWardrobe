@@ -67,7 +67,7 @@ const OptionSelector: React.FC<Props> = ({
 
   // 单选赋值统一入口：选中「其他」时自动展开内联输入（修复无法自定义问题）
   const applySingle = (opt: string) => {
-    const isFallback = allowCustom && mode !== 'multi' && opt === FALLBACK_OPTION;
+    const isFallback = Boolean(allowCustom && mode !== 'multi' && opt === FALLBACK_OPTION);
     setFallbackActive(isFallback);
     setFallbackDraft('');
     onChange(opt);

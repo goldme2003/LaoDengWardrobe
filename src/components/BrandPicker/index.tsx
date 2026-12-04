@@ -67,7 +67,7 @@ const BrandPicker: React.FC<Props> = ({
 
   const toggleStar = (b: string, e) => {
     e.stopPropagation();
-    onToggleFavorite && onToggleFavorite(b);
+    onToggleFavorite?.(b);
   };
 
   return (
@@ -93,9 +93,13 @@ const BrandPicker: React.FC<Props> = ({
           {sortedBrands.length === 0 && !exactNew() && (
             <Text className={styles.emptyText}>无匹配品牌，可直接输入</Text>
           )}
-          {sortedBrands.map((b) => (
+          {sortedBrands.map((b, brandIndex) => (
             <View key={b} className={styles.row} onClick={() => pick(b)}>
-              <Text className={classnames(styles.star, favoriteBrands.includes(b) && styles.starOn)}>
+              <Text
+                id={`brand-favorite-${brandIndex}`}
+                className={classnames(styles.star, favoriteBrands.includes(b) && styles.starOn)}
+                onClick={(e) => toggleStar(b, e)}
+              >
                 {favoriteBrands.includes(b) ? '★' : '☆'}
               </Text>
               <Text className={classnames(styles.brandName, usedBrands.includes(b) && styles.brandUsed)}>

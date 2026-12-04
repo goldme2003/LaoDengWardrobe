@@ -25,6 +25,9 @@ const PLAN_TYPE_ORDER = ['上装', '外套', '裤装', '裙装', '连衣裙', '�
 // v1.17.1：备选套序号中文（超出后回落数字）
 const PLAN_SET_CN = ['一', '二', '三', '四', '五'];
 
+/** v2.2.5：套装签名（衣物 id 排序后拼接）——用于剔除衣物完全相同、仅场景标签不同的重复套装 */
+const outfitSig = (ids: string[]): string => [...ids].sort().join('|');
+
 /** v1.4.3：小程序启动标记（由 app.tsx useLaunch 写入），首次进入首页时自动执行穿搭推荐 */
 const APP_LAUNCH_FLAG = 'ldw_app_launched';
 
@@ -58,6 +61,8 @@ const WardrobePage: React.FC = () => {
   // v1.10.0：明日推荐当天缓存（按衣橱隔离，跨天自动重置）
   const dailyOutfitsMap = useWardrobeStore((s) => s.dailyOutfits);
   const appendDailyOutfit = useWardrobeStore((s) => s.appendDailyOutfit);
+  // v2.2.5：今日备选套装——长按移出全部衣物后记住「已移出」，避免渲染时回落成整套预览
+  const [movedOutSets, setMovedOutSets] = useState<string[]>([]);
   // v1.12.0：自定义搭配场景（「＋ 场景」手输入库，如 相亲/约会/婚礼）
   const customScenes = useWardrobeStore((s) => s.customScenes);
   const addCustomScene = useWardrobeStore((s) => s.addCustomScene);
@@ -84,6 +89,8 @@ const WardrobePage: React.FC = () => {
   // v1.6.1：出差模式
   const [mode, setMode] = useState<'local' | 'trip'>('local');
   const [tripCity, setTripCity] = useState<string>('');
+  // v2.3.3：点击「出差天气」后请求 WeatherCard 弹出城市选择面板的信号（每次进入出差模式自增）
+  const [tripSheetSignal, setTripSheetSignal] = useState(0);
 
   // 滚动联动状态（用 ref，避免高频渲染）
   const lastScrollTop = useRef(0);
@@ -91,6 +98,8 @@ const WardrobePage: React.FC = () => {
   // v1.1：侧边栏选中态同步独立节流
   const lastSyncTs = useRef(0);
   const windowHeight = useRef(667);
+  // v2.3.7：天气请求序号（过期响应丢弃守卫）
+  const weatherReqRef = useRef(0);
   useEffect(() => {
     try {
       windowHeight.current = Taro.getSystemInfoSync().windowHeight || 667;
@@ -143,19 +152,26 @@ const WardrobePage: React.FC = () => {
   });
 
   const loadWeather = useCallback(async () => {
+    // v2.3.3：出差模式未选定目的地时不查询（点击「出差天气」先弹城市选择框，选定后再查）
+    if (mode === 'trip' && !tripCity) return;
+    // v2.3.7：请求序号守卫——切回当地时旧城市的先行请求可能晚于定位后的新请求返回，
+    // 过期响应直接丢弃，避免天气卡与推荐被旧城市结果覆盖
+    const reqId = ++weatherReqRef.current;
     setWeatherLoading(true);
     setWeatherFailed(false);
     setWeatherCity(activeCity);
     try {
       const info = await getWeather(activeCity);
+      if (reqId !== weatherReqRef.current) return;
       setWeather(info);
     } catch (e) {
+      if (reqId !== weatherReqRef.current) return;
       console.error('[Wardrobe] 天气加载失败', e);
       setWeatherFailed(true);
     } finally {
-      setWeatherLoading(false);
+      if (reqId === weatherReqRef.current) setWeatherLoading(false);
     }
-  }, [activeCity]);
+  }, [activeCity, mode, tripCity]);
 
   // v1.7.0：城市变化（含启动自动定位刷新）后自动重载天气——
   // 修复「定位刷新了 city 但天气仍停留在旧城市/默认城市」的问题；
@@ -261,9 +277,21 @@ const WardrobePage: React.FC = () => {
         if (q.kind === 'counted') recordTripUse();
       }
       setMode(m);
-      setWeatherTick((t) => t + 1);
+      if (m === 'trip') {
+        // v2.3.3：切出差模式先清空天气（防止本地天气被误用于出差推荐），
+        // 并发出弹层信号让城市选择框立即弹出，选定目的地后再查天气与推荐
+        setWeather(null);
+        setWeatherFailed(false);
+        setTripSheetSignal((s) => s + 1);
+      } else {
+        // v2.3.7：切回当地天气时立即重新定位——出差期间可能已发生位置变化，
+        // 且定位成功后 setCity 会联动天气与推荐自动刷新（此前的 bug：仅刷新天气，
+        // 沿用切换前缓存的手动城市，导致「回到当地仍显示出差城市」）
+        refreshLocation();
+        setWeatherTick((t) => t + 1);
+      }
     },
-    [memberTier, memberUsage.tripUsed, recordTripUse, goMember]
+    [memberTier, memberUsage.tripUsed, recordTripUse, goMember, refreshLocation]
   );
 
   // v0.7.3：tabBar 选中色/文字色随当前衣橱主题联动（微信端经 setTabBarStyle 动态设置；
@@ -292,6 +320,8 @@ const WardrobePage: React.FC = () => {
     lastScrollTop.current = 0;
     activeTypeRef.current = '';
     setActiveType('');
+    // v2.2.5：切换衣橱后重置「已移出」的备选套装标记
+    setMovedOutSets([]);
   }, [currentWardrobeId]);
 
   // v0.6：明日穿搭已选件数（剔除已删除衣物）
@@ -366,19 +396,32 @@ const WardrobePage: React.FC = () => {
 
   const itemMap = useMemo(() => new Map(currentItems.map((it) => [it.id, it])), [currentItems]);
 
-  const cachedVMs = useMemo<OutfitVM[]>(
-    () =>
-      cachedEntries
-        .map((e) => ({
-          id: e.id,
-          scene: e.scene as SceneId,
-          sceneLabel: e.sceneLabel,
-          reason: e.reason,
-          source: e.source,
-          items: e.itemIds.map((id) => itemMap.get(id)).filter(Boolean) as ClothingItem[]
-        }))
-        .filter((vm) => vm.items.length > 0),
-    [cachedEntries, itemMap]
+  const cachedVMs = useMemo<OutfitVM[]>(() => {
+    // v2.2.5：按衣物组合去重——同一批衣物即使场景标签不同（如「日常」与「旅行」）只保留首套，
+    // 修复「多套备选衣物完全一样」；历史缓存中已有的重复套在展示层一并剔除
+    const seen = new Set<string>();
+    return cachedEntries
+      .map((e) => ({
+        id: e.id,
+        scene: e.scene as SceneId,
+        sceneLabel: e.sceneLabel,
+        reason: e.reason,
+        source: e.source,
+        items: e.itemIds.map((id) => itemMap.get(id)).filter(Boolean) as ClothingItem[]
+      }))
+      .filter((vm) => {
+        if (vm.items.length === 0) return false;
+        const sig = outfitSig(vm.items.map((it) => it.id));
+        if (seen.has(sig)) return false;
+        seen.add(sig);
+        return true;
+      });
+  }, [cachedEntries, itemMap]);
+
+  // v2.2.5：当前仍展示的备选套装（长按移出整套后隐藏；全部移出时提示「无备选套装」）
+  const visibleSets = useMemo(
+    () => cachedVMs.filter((vm) => !movedOutSets.includes(vm.id)),
+    [cachedVMs, movedOutSets]
   );
 
   // v1.18.0：自选套——明日穿搭中不属于任何备选套的衣物聚合为一套
@@ -518,13 +561,23 @@ const WardrobePage: React.FC = () => {
       const reqId = ++genReqRef.current;
       setGenLoading(true);
       const sceneUsed = sceneOverride || scene;
+      // v2.2.5：已有套装的衣物签名——新生成的搭配若与已有完全相同（仅场景标签不同）则视为重复
+      const existingSigs = new Set(
+        cachedEntries.filter((e) => e.itemIds.length > 0).map((e) => outfitSig(e.itemIds))
+      );
+      /** 从本地规则引擎结果中取第一套与已有套装不同的搭配（衣物过少时可能没有） */
+      const firstNewLocal = (): RecommendOutfit | null => {
+        const base = buildOutfits(weather, currentItems, sceneUsed);
+        return base.find((o) => !existingSigs.has(outfitSig(o.items.map((it) => it.id)))) || null;
+      };
       try {
         if (tierCfg.weatherLevel === 'basic') {
-          const base = buildOutfits(weather, currentItems, sceneUsed);
-          const pick = base[0];
+          const pick = firstNewLocal();
           if (pick && reqId === genReqRef.current) {
             appendLocalOutfit(pick);
             jumpToLatest();
+          } else if (reqId === genReqRef.current) {
+            Taro.showToast({ title: '衣橱衣物较少，暂时无法生成新的不同搭配', icon: 'none', duration: 2500 });
           }
           return;
         }
@@ -539,6 +592,10 @@ const WardrobePage: React.FC = () => {
         });
         if (res && reqId === genReqRef.current) {
           const picked = res.itemIds.map((id) => itemMap.get(id)).filter(Boolean) as ClothingItem[];
+          // v2.2.5：AI 返回的衣物与已有套装完全相同 → 视为重复，转本地规则引擎另取一套
+          if (picked.length && existingSigs.has(outfitSig(picked.map((it) => it.id)))) {
+            throw new Error('OUTFIT_DUPLICATE');
+          }
           if (picked.length) {
             const sceneLabel = sceneLabelOf(res.scene);
             appendDailyOutfit(currentWardrobeId, {
@@ -555,18 +612,21 @@ const WardrobePage: React.FC = () => {
         }
         throw new Error('OUTFIT_EMPTY');
       } catch (e) {
-        // 云函数未返回 / 出错：本地规则引擎兜底（v1.8.1 口径，不显示「兜底推荐」角标）
-        const base = buildOutfits(weather, currentItems, sceneUsed);
-        if (base[0] && reqId === genReqRef.current) {
-          appendLocalOutfit(base[0]);
+        // 云函数未返回 / 出错 / 与已有套装重复：本地规则引擎兜底（v1.8.1 口径，不显示「兜底推荐」角标）
+        const pick = firstNewLocal();
+        if (pick && reqId === genReqRef.current) {
+          appendLocalOutfit(pick);
           jumpToLatest();
+        } else if (reqId === genReqRef.current) {
+          // v2.2.5：衣物过少、本地也生成不出不同搭配时明确提示，且不占用当日套数
+          console.warn('[Wardrobe] 明日推荐生成失败：', (e as Error).message);
+          Taro.showToast({ title: '衣橱衣物较少，暂时无法生成新的不同搭配', icon: 'none', duration: 2500 });
         }
-        else console.warn('[Wardrobe] 明日推荐生成失败：', (e as Error).message);
       } finally {
         if (reqId === genReqRef.current) setGenLoading(false);
       }
     },
-    [weather, weatherFailed, weatherStale, currentItems, scene, tierCfg.weatherLevel, gender, age, aiLevel, itemMap, appendLocalOutfit, appendDailyOutfit, currentWardrobeId, sceneLabelOf, jumpToLatest]
+    [weather, weatherFailed, weatherStale, currentItems, scene, tierCfg.weatherLevel, gender, age, aiLevel, itemMap, appendLocalOutfit, appendDailyOutfit, currentWardrobeId, sceneLabelOf, jumpToLatest, cachedEntries]
   );
   const generateRef = useRef(generateOutfit);
   useEffect(() => {
@@ -854,9 +914,13 @@ const WardrobePage: React.FC = () => {
 
   // v1.2.0：取消手风琴「滑动自动收起/展开」（原自动缩放导致浏览时空间反复变化）
   // 分组默认全部展开，仅保留手动点击组头展开/收起；滚动只用于同步右侧标签栏选中态。
+  // v2.3.2：手动定位（点击侧边栏）/组头收展后 500ms 内屏蔽滚动联动——
+  // pageScrollTo 平滑滚动经过中间分组时，激活线扫过会来回改写选中态，导致右侧标签
+  // 在点击项与途经项之间波动后才定位回点击项；屏蔽窗口覆盖滚动动画（300ms）+ 余量。
   usePageScroll(() => {
     if (!showAccordion) return;
     const nowTs = Date.now();
+    if (nowTs - lastManualTs.current < 500) return;
     if (nowTs - lastSyncTs.current < 120) return;
     lastSyncTs.current = nowTs;
     syncActiveType();
@@ -925,11 +989,14 @@ const WardrobePage: React.FC = () => {
         onSwitchMode={handleSwitchMode}
         activeCity={activeCity}
         located={mode === 'local' && citySource === 'located'}
+        tripSheetSignal={tripSheetSignal}
         onSelectCity={(c) => {
-          if (c === activeCity) return;
           if (mode === 'trip') {
+            // v2.3.3：出差模式选城——同城且已有天气时跳过；同城但天气被清（重新进入出差模式）仍需查询
+            if (c === tripCity && weather) return;
             setTripCity(c);
           } else {
+            if (c === activeCity) return;
             setCity(c, 'manual'); // v1.8.0（F-17）：手动选城标记来源，定位图标随之消失
           }
           setWeatherTick((t) => t + 1);
@@ -991,6 +1058,7 @@ const WardrobePage: React.FC = () => {
           age={currentWardrobe?.age ?? null}
           tier={memberTier}
           quota={tierCfg.seasonalPerDay}
+          city={activeCity}
           viewed={memberUsage.seasonalViewed}
           onShow={recordSeasonalView}
         />
@@ -1008,7 +1076,7 @@ const WardrobePage: React.FC = () => {
             <Text className={styles.planEntryDesc}>
               {tomorrowIds.length > 0
                 ? `已选 ${tomorrowIds.length} 件 · 衣橱长按衣物可加入`
-                : '衣橱长按衣物加入，或从备选套挑选'}
+                : '衣橱长按衣物加入，或从备选套装挑选'}
             </Text>
           </View>
           <Text className={styles.planEntryArrow}>›</Text>
@@ -1035,28 +1103,47 @@ const WardrobePage: React.FC = () => {
             />
           )}
 
-          {/* v1.17.1：今日备选套（首页推荐缓存）——整套点选应用；v1.20.5：长按套内图片移出单件 */}
-          {planGroups.length > 0 && cachedVMs.length > 0 && (
+          {/* v1.17.1：今日备选套装（首页推荐缓存）——点击套装应用；v1.20.5：长按图片移出单件
+              v2.2.5：长按移出最后一件后不再回退成整套预览（原逻辑 picked 为空即回落全套，
+              表现为「删掉最后一件又变回两件」）；整套移出后隐藏卡片，全部移出显示「无备选套装」 */}
+          {planGroups.length > 0 && visibleSets.length > 0 && (
             <View className={styles.planSets}>
-              <Text className={styles.planSectionTitle}>今日备选套（点击整套应用 · 长按图片移出）</Text>
-              {cachedVMs.map((vm, idx) => {
-                // v1.20.6 修复：长按移出后套内展示跟随实际勾选（picked）——
-                // 已应用（或部分移出）时只展示仍在明日穿搭中的衣物，未应用时展示整套预览
+              <Text className={styles.planSectionTitle}>今日备选套装（点击套装应用 · 长按图片移出）</Text>
+              {visibleSets.map((vm) => {
+                const idx = cachedVMs.findIndex((v) => v.id === vm.id);
+                const setNo = PLAN_SET_CN[idx] || idx + 1;
+                // 套内展示跟随实际勾选（picked）：已应用（或部分移出）时只展示仍在明日穿搭中的衣物
                 const picked = vm.items.filter((it) => tomorrowIds.includes(it.id));
                 const active = vm.items.length > 0 && picked.length === vm.items.length;
                 const shown = picked.length > 0 ? picked : vm.items;
+                const moveOutSet = () => {
+                  setMovedOutSets((prev) => (prev.includes(vm.id) ? prev : [...prev, vm.id]));
+                  Taro.showToast({ title: `已将第${setNo}套装移出备选`, icon: 'none' });
+                };
+                const removeItem = (it: ClothingItem) => {
+                  // 未应用的套装没有可移出的衣物：长按即整套移出
+                  if (picked.length === 0) {
+                    moveOutSet();
+                    return;
+                  }
+                  toggleTomorrowItem(it.id);
+                  if (picked.filter((p) => p.id !== it.id).length === 0) moveOutSet();
+                  else Taro.showToast({ title: `已将「${it.name}」移出明日穿搭`, icon: 'none' });
+                };
                 return (
                   <View
-                    key={`${vm.scene}-${idx}`}
+                    key={vm.id}
                     className={`${styles.planSetCard} ${active ? styles.planSetCardActive : ''}`}
                     onClick={() => {
+                      // 重新应用时同时取消「已移出」标记
+                      setMovedOutSets((prev) => prev.filter((k) => k !== vm.id));
                       adoptTomorrowItems(vm.items.map((it) => it.id));
-                      Taro.showToast({ title: `已选第${PLAN_SET_CN[idx] || idx + 1}套为明日穿搭`, icon: 'success' });
+                      Taro.showToast({ title: `已选第${setNo}套装为明日穿搭`, icon: 'success' });
                     }}
                   >
                     <View className={styles.planSetHeader}>
                       <Text className={styles.planSetTitle}>
-                        第{PLAN_SET_CN[idx] || idx + 1}套备选 · {vm.sceneLabel || '推荐搭配'}
+                        第{setNo}套装 · {vm.sceneLabel || '推荐搭配'}
                       </Text>
                       {active ? (
                         <Text className={styles.planSetCheck}>✓ 已选</Text>
@@ -1069,10 +1156,7 @@ const WardrobePage: React.FC = () => {
                         <View
                           key={it.id}
                           className={styles.planItem}
-                          onLongPress={() => {
-                            toggleTomorrowItem(it.id);
-                            Taro.showToast({ title: `已将「${it.name}」移出明日穿搭`, icon: 'none' });
-                          }}
+                          onLongPress={() => removeItem(it)}
                         >
                           <Image className={styles.planPhoto} src={it.photos[0]} mode='aspectFill' />
                           <Text className={styles.planName} numberOfLines={1}>
@@ -1087,19 +1171,19 @@ const WardrobePage: React.FC = () => {
             </View>
           )}
 
-          {/* v1.18.0：自选套——首页长按衣物加入的衣物聚合为一套；v1.20.5：长按套内图片移出单件 */}
+          {/* v1.18.0：自选套装——首页长按衣物加入的衣物聚合为一套；v1.20.5：长按图片移出单件 */}
           {customSetItems.length > 0 && (
             <View className={styles.planSets}>
-              <Text className={styles.planSectionTitle}>我的自选套（首页长按衣物加入 · 长按图片移出）</Text>
+              <Text className={styles.planSectionTitle}>我的自选套装（首页长按衣物加入 · 长按图片移出）</Text>
               <View
                 className={styles.planSetCard}
                 onClick={() => {
                   customSetItems.forEach((it) => toggleTomorrowItem(it.id));
-                  Taro.showToast({ title: '已取消自选套', icon: 'none' });
+                  Taro.showToast({ title: '已取消自选套装', icon: 'none' });
                 }}
               >
                 <View className={styles.planSetHeader}>
-                  <Text className={styles.planSetTitle}>自选搭配 · {customSetItems.length} 件</Text>
+                  <Text className={styles.planSetTitle}>自选套装 · {customSetItems.length} 件</Text>
                   <Text className={styles.planSetCheck}>✓ 已选 · 点击取消</Text>
                 </View>
                 <View className={styles.planGrid}>
@@ -1123,12 +1207,15 @@ const WardrobePage: React.FC = () => {
             </View>
           )}
 
-          {/* v1.20.5：手动勾选区已移除——衣物选择统一在首页长按完成；v1.20.8：「完成」按钮移除，经顶部「‹ 返回」退出 */}
-          {customSetItems.length === 0 && cachedVMs.length === 0 && (
+          {/* v1.20.5：手动勾选区已移除——衣物选择统一在首页长按完成；v1.20.8：「完成」按钮移除，经顶部「‹ 返回」退出
+              v2.2.5：备选套装全部移出后显示「无备选套装」 */}
+          {customSetItems.length === 0 && visibleSets.length === 0 && (
             <View className={styles.planSets}>
-              <Text className={styles.planSectionTitle}>暂无已选衣物</Text>
+              <Text className={styles.planSectionTitle}>无备选套装</Text>
               <Text className={styles.planSectionTip}>
-                回到衣橱长按衣物即可加入明日穿搭；也可在上方推荐卡生成今日备选套
+                {cachedVMs.length > 0
+                  ? '今日备选套装已全部移出，点击「‹ 返回」后可在推荐卡重新生成搭配'
+                  : '回到衣橱长按衣物即可加入明日穿搭；也可在上方推荐卡生成今日备选套装'}
               </Text>
             </View>
           )}
