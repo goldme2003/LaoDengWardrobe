@@ -3,11 +3,13 @@
  * 与云函数环境变量无关——此处为前端打包期开关，控制对应功能的入口与展示。 */
 export const FEATURES = {
   /**
-   * 支付功能总开关——v2.2.1（GLM模型版）已关闭。
-   * 关闭期间客户端不含任何支付/退款调用入口（下单、拉起支付、档位轮询、查单自愈、售后退款均已移除），
-   * 会员档位恢复为测试态本地自由切换；如需重新开放支付，需从 untested 分支恢复支付流程后再置回 true。
+   * 支付功能总开关——v2.5.0 恢复为微信支付「服务商模式」（特约商户）：
+   * member.createOrder（APIv3 JSAPI 下单）→ wx.requestPayment 拉起 → 回调发货/查单兜底 → 售后退款。
+   * 前提：服务商/特约商户签约完成、云函数凭据（WP_SP_MCHID / WP_SUB_MCHID / WP_MCH_SERIAL_NO /
+   * WP_MCH_PRIVATE_KEY / WP_APIV3_KEY / WP_NOTIFY_URL / WP_SP_APPID）配置完成、payCallback 已挂 HTTP 访问服务；
+   * 未配置时云端返回 NOT_CONFIGURED，页面按钮降级为「暂未开放」。
    */
-  paymentEnabled: false,
+  paymentEnabled: true,
   /**
    * 当季推荐图开关（GLM 模型生成 + 本地示例图兜底）。
    * false = 首页当季推荐卡仅展示标题与「暂未开放」提示，隐藏图组/风格条/生图入口与额度计数。

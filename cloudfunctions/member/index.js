@@ -1,30 +1,31 @@
-/** 会员中心云函数（v1.9.0，F-19；v2.1.0 改造为微信小程序「虚拟支付」通道）
- * 入参：{ action: 'ping' | 'getMember' | 'createOrder' | 'queryOrder', tier?, jsCode?, orderId? }
+/** 会员中心云函数（v1.9.0，F-19；v2.5.0 重写为微信支付「服务商模式」APIv3 通道）
+ * 入参：{ action: 'ping' | 'getMember' | 'createOrder' | 'queryOrder' | 'listOrders' | 'refundOrder', tier?, orderId?, reason? }
  * 出参：
  *   getMember   → { code:'OK', tier:'free'|'vip'|'svip' }
- *   createOrder → { code:'OK', orderId, payData: { signData, mode:'short_series_goods', paySig, signature } }
- *              或 { code:'ALREADY_MEMBER'|'NOT_CONFIGURED'|'BAD_PARAM'|'SIGN_ERROR'|'DB_ERROR', message? }
- *   queryOrder  → { code:'OK'|'NOT_PAID'|'BAD_PARAM'|'NOT_CONFIGURED', delivered?, message? }
- * 背景（v2.1.0，依据官方《虚拟支付：个人》文档）：
- *   1. 小程序主体为个人，官方已向个人主体开放虚拟支付（条件：服务类目含「工具」+ 认证 + 备案；
- *      月限额 10 万元；费率 Android 1% / iOS 12%）。此前走 cloudPay.unifiedOrder + wx.requestPayment
- *      售卖虚拟商品被平台拦截（「小程序对应支付能力已被限制」），v2.1.0 起改走虚拟支付专用链路；
- *   2. 模式：道具直购（mode = short_series_goods）。会员买断 = 道具：MP 后台【虚拟支付 → 道具管理】
- *      创建 VIP（1990 分）/ SVIP（2990 分）道具并发布，道具 ID 经环境变量 VP_PRODUCT_VIP / VP_PRODUCT_SVIP 配置；
- *   3. 凭据（云函数环境变量）：VP_OFFER_ID（OfferID）、VP_APP_KEY（现网 AppKey）、
- *      WX_APP_SECRET（AppSecret，code2Session 换 session_key 用）、VP_PRODUCT_VIP / VP_PRODUCT_SVIP；
- *   4. 签名（官方 5.5）：paySig = HMAC-SHA256(AppKey, 'requestVirtualPayment&' + signData)；
- *      signature = HMAC-SHA256(session_key, signData)；signData 为固定键序 JSON 串（不得格式化）；
- *   5. 发货：以平台发货推送（payCallback 云函数，xpay_goods_deliver_notify）为主，
- *      推送丢失由 queryOrder（/xpay/query_order 查单）兜底；前端支付回调不作为发货依据。
- * v2.1.7：修复兜底查单三处缺陷（缺 access_token / status 数字枚举按字符串匹配 / wx_order_id 字段名），
- *      已支付未发货订单（平台 status=2）重进会员页即可自动补发货。
- * v2.1.8：queryOrder 支持缺省 orderId 自动定位最近一笔未完成订单（7 天内），响应携带订单档位
- *      tier 配合前端按目标档位轮询生效——修复「已开通 VIP 后购买 SVIP 被已有 VIP 误判为开通成功」竞态。
- * v2.2.0：1) VIP 升级 SVIP 补差价——VIP 用户购买 SVIP 时改用升级道具（SVIP_Upgrade_Tool，补差价），
- *      权益直接覆盖、无需重复全额购买；2) 新增售后退款链路——refundOrder（官方 POST /xpay/refund_order
- *      发起退款任务，受理后会员档位自动还原为该用户剩余已支付订单中的最高档位）与 listOrders
- *      （订单列表 + 退款状态复核：query_order status 5=商户侧扣款完成（退款中）/ 7=退款失败 / 8=用户侧收款完成）。 */
+ *   createOrder → { code:'OK', orderId, payData: { timeStamp, nonceStr, package, signType:'RSA', paySign } }
+ *              或 { code:'ALREADY_MEMBER'|'NOT_CONFIGURED'|'BAD_PARAM'|'PAY_ERROR'|'DB_ERROR', message?, provider? }
+ *   queryOrder  → { code:'OK'|'NOT_PAID'|'BAD_PARAM'|'NOT_CONFIGURED', delivered?, tier?, message?, provider? }
+ *   listOrders  → { code:'OK', orders:[...] }
+ *   refundOrder → { code:'OK'|'REFUND_IN_PROGRESS'|'ALREADY_REFUNDED'|'REFUND_FAILED'|..., ... }
+ * 背景（v2.5.0，依据官方《微信支付服务商模式 APIv3》文档）：
+ *   1. 此前 v2.1.0–v2.4.0 走「虚拟支付（个人主体专用，wx.requestVirtualPayment + xpay）」链路，
+ *      本次按需求方确认彻底替换为普通微信支付服务商模式（特约商户）：
+ *      JSAPI 下单（POST /v3/pay/partner/transactions/jsapi）→ 前端 wx.requestPayment 拉起；
+ *   2. 凭据（云函数环境变量，禁止写入代码/文档）：
+ *      WP_SP_MCHID（服务商商户号）、WP_SUB_MCHID（特约商户号）、WP_SP_APPID（服务商绑定的 AppID）、
+ *      WP_MCH_SERIAL_NO（商户 API 证书序列号）、WP_MCH_PRIVATE_KEY（商户 API 私钥 PEM，\n 用 \\n 转义）、
+ *      WP_APIV3_KEY（APIv3 密钥 32 位）、WP_NOTIFY_URL（支付/退款回调通知地址，云开发 HTTP 访问服务）、
+ *      WX_APPID（小程序 AppID）、WP_APPID_MODE（小程序与商户号的绑定层级：'sub'=特约商户绑定[默认]，'sp'=服务商绑定）；
+ *   3. 请求签名：Authorization: WECHATPAY2-SHA256-RSA2048，
+ *      签名串 = 'METHOD\nURL\n时间戳\n随机串\n请求体\n'，RSA-SHA256 商户私钥签名；
+ *   4. 发货：以微信支付回调推送（payCallback 云函数，TRANSACTION.SUCCESS）为主，
+ *      推送丢失由 queryOrder（/v3/pay/partner/transactions/out-trade-no/{单号} 查单）兜底补发货；
+ *      发货前校验回调/查单金额与订单金额一致（防篡改）；
+ *   5. 退款：POST /v3/refund/partner/refunds（全额退款），退款结果经回调（REFUND.*）与
+ *      listOrders 顺带的退款单查询（GET /v3/refund/partner/refunds/out-refund-no/{单号}）双路同步；
+ *   6. 会员档位仍以云端 members 集合为唯一权威，发货/退款均只按订单档位升降还原。
+ * 价格说明：VIP 1990 分 / SVIP 2990 分（与 src/config/membership.ts 一致），
+ *   测试期可经 WP_PRICE_VIP / WP_PRICE_SVIP 环境变量临时覆盖为 1 分；VIP 升级 SVIP 补差价 = 两档差额。 */
 const cloud = require('wx-server-sdk');
 const crypto = require('crypto');
 const https = require('https');
@@ -32,80 +33,114 @@ const https = require('https');
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 const db = cloud.database();
 
-/** 档位价格（分，须与 MP 后台道具价格一致）与商品名
- * v2.1.6：需求方临时将后台两道具改为 0.01 元测试价，代码同步 1 分（上线前恢复 1990/2990 时须同步改回） */
+/** 档位价格（分，须与 MP 端 src/config/membership.ts 的 price 保持一致；测试价经环境变量覆盖） */
 const TIERS = {
-  vip: { label: 'VIP', totalFee: 1 },
-  svip: { label: 'SVIP', totalFee: 1 }
+  vip: { label: 'VIP', totalFee: Number(process.env.WP_PRICE_VIP) || 1990 },
+  svip: { label: 'SVIP', totalFee: Number(process.env.WP_PRICE_SVIP) || 2990 }
 };
-/** v2.2.0：VIP 升级 SVIP 补差价道具价格（分）。当前测试期与后台道具一致为 1 分（0.01 元）；
- * 上线时后台将升级道具改为 ¥10（1000 分），代码经环境变量 VP_SVIP_UPGRADE_PRICE=1000 配置（或改此默认值） */
-const SVIP_UPGRADE_FEE = Number(process.env.VP_SVIP_UPGRADE_PRICE) || 1;
-/** 道具 ID（MP 后台虚拟支付 → 道具管理 实际发布的 ID；可经环境变量 VP_PRODUCT_* 覆盖）
- * v2.1.4：对齐需求方后台实际道具 ID——此前默认 vip_member/svip_member 与后台不符，导致拉起支付即失败
- * v2.2.0：新增升级道具 SVIP_Upgrade_Tool（¥10 补差价，MP 后台需新增该道具并发布） */
-const PRODUCT_IDS = {
-  vip: process.env.VP_PRODUCT_VIP || 'VIP_Tool',
-  svip: process.env.VP_PRODUCT_SVIP || 'SVIP_Tool',
-  svipUpgrade: process.env.VP_PRODUCT_SVIP_UPGRADE || 'SVIP_Upgrade_Tool'
-};
-const OFFER_ID = process.env.VP_OFFER_ID || '';
-const APP_KEY = process.env.VP_APP_KEY || '';
-const WX_APP_SECRET = process.env.WX_APP_SECRET || '';
 
-function hmacSha256(key, msg) {
-  return crypto.createHmac('sha256', key).update(msg, 'utf8').digest('hex');
+/** 服务商模式凭据（全部经云函数环境变量注入） */
+const SP_MCHID = process.env.WP_SP_MCHID || '';
+const SUB_MCHID = process.env.WP_SUB_MCHID || '';
+const SP_APPID = process.env.WP_SP_APPID || '';
+const MCH_SERIAL_NO = process.env.WP_MCH_SERIAL_NO || '';
+const APIV3_KEY = process.env.WP_APIV3_KEY || '';
+const NOTIFY_URL = process.env.WP_NOTIFY_URL || '';
+const APPID_MODE = (process.env.WP_APPID_MODE || 'sub').toLowerCase() === 'sp' ? 'sp' : 'sub';
+const MINI_APPID = process.env.WX_APPID || 'wx39b06c23f0c0b71e';
+/** 小程序 AppID 在当前绑定层级下对应的 appid（下单与 paySign 均使用它） */
+const PAY_APPID = APPID_MODE === 'sp' ? SP_APPID : MINI_APPID;
+
+/** 商户 API 私钥（PEM；环境变量中换行以 \\n 存放） */
+function merchantPrivateKey() {
+  const raw = process.env.WP_MCH_PRIVATE_KEY || '';
+  if (!raw) return '';
+  const pem = raw.replace(/\\n/g, '\n');
+  return pem.includes('-----BEGIN') ? pem : `-----BEGIN PRIVATE KEY-----\n${pem}\n-----END PRIVATE KEY-----`;
 }
 
-/** HTTPS GET/POST 轻量封装（code2Session 与 /xpay/query_order 使用） */
-function httpJson(urlPath, { method = 'GET', body = '', timeout = 15000 } = {}) {
+const REQUIRED_CONFIG = () => ({
+  spMchid: SP_MCHID,
+  subMchid: SUB_MCHID,
+  spAppid: SP_APPID,
+  mchSerial: MCH_SERIAL_NO,
+  privateKey: process.env.WP_MCH_PRIVATE_KEY || '',
+  apiv3Key: APIV3_KEY,
+  notifyUrl: NOTIFY_URL
+});
+
+const isConfigured = () => {
+  const c = REQUIRED_CONFIG();
+  return Object.keys(c).every((k) => !!c[k]);
+};
+
+const randStr = (len = 32) => {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let s = '';
+  for (let i = 0; i < len; i++) s += chars[Math.floor(Math.random() * chars.length)];
+  return s;
+};
+
+/** RSA-SHA256 商户私钥签名（APIv3 请求签名 / 前端拉起支付 paySign 共用） */
+function signRSA(message) {
+  const key = merchantPrivateKey();
+  if (!key) throw new Error('MERCHANT_PRIVATE_KEY_MISSING');
+  return crypto.createSign('RSA-SHA256').update(message, 'utf8').sign(key, 'base64');
+}
+
+/** 构造 APIv3 Authorization 头（官方「商户签名」规范：5 段式签名串，末尾含换行） */
+function authHeader(method, canonicalUrl, body) {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const nonce = randStr(32);
+  const message = `${method}\n${canonicalUrl}\n${timestamp}\n${nonce}\n${body || ''}\n`;
+  const signature = signRSA(message);
+  return (
+    'WECHATPAY2-SHA256-RSA2048 ' +
+    `mchid="${SP_MCHID}",nonce_str="${nonce}",timestamp="${timestamp}",serial_no="${MCH_SERIAL_NO}",signature="${signature}"`
+  );
+}
+
+/** 微信支付 APIv3 请求封装（api.mch.weixin.qq.com；返回 HTTP 状态码 + JSON 应答） */
+function mchRequest(method, urlPathWithQuery, bodyObj) {
+  const body = bodyObj ? JSON.stringify(bodyObj) : '';
   return new Promise((resolve, reject) => {
     const req = https.request(
       {
-        hostname: 'api.weixin.qq.com',
-        path: urlPath,
+        hostname: 'api.mch.weixin.qq.com',
+        path: urlPathWithQuery,
         method,
         headers: {
           'Content-Type': 'application/json',
-          'Content-Length': method === 'POST' ? Buffer.byteLength(body) : 0
+          Accept: 'application/json',
+          'User-Agent': 'LaodengWardrobe/2.5.0',
+          Authorization: authHeader(method, urlPathWithQuery, body),
+          ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {})
         },
-        timeout
+        timeout: 15000
       },
       (res) => {
         let buf = '';
         res.on('data', (c) => (buf += c));
-        res.on('error', (e) => reject(new Error('WX_HTTP_ERROR: ' + e.message)));
+        res.on('error', (e) => reject(new Error('WP_HTTP_ERROR: ' + e.message)));
         res.on('end', () => {
+          let json = null;
           try {
-            resolve(JSON.parse(buf));
+            json = buf ? JSON.parse(buf) : null;
           } catch (e) {
-            reject(new Error('WX_BAD_JSON: ' + buf.slice(0, 200)));
+            json = null;
           }
+          resolve({ status: res.statusCode, json, raw: buf.slice(0, 500) });
         });
       }
     );
     req.on('timeout', () => {
       req.destroy();
-      reject(new Error('WX_HTTP_TIMEOUT'));
+      reject(new Error('WP_HTTP_TIMEOUT'));
     });
     req.on('error', (e) => reject(e));
-    if (method === 'POST') req.write(body);
+    if (body) req.write(body);
     req.end();
   });
-}
-
-/** wx.login 的 jsCode → session_key（官方 code2Session；每次 wx.login 会刷新 session_key，
- * 因此下单实时换取，不做长期缓存） */
-async function code2Session(jsCode) {
-  const path =
-    `/sns/jscode2session?appid=${process.env.WX_APPID || 'wx39b06c23f0c0b71e'}` +
-    `&secret=${encodeURIComponent(WX_APP_SECRET)}&js_code=${encodeURIComponent(jsCode)}` +
-    '&grant_type=authorization_code';
-  const res = await httpJson(path);
-  if (!res || !res.session_key) {
-    throw new Error('CODE2SESSION_FAILED: ' + JSON.stringify(res).slice(0, 160));
-  }
-  return res;
 }
 
 const contextTier = async (openid) => {
@@ -120,15 +155,16 @@ const contextTier = async (openid) => {
   }
 };
 
-/** 发货（订单置 paid + members 写入档位；幂等：订单已 paid 直接返回） */
-async function deliverOrder(order, wxOrderId) {
+/** 发货（订单置 paid + members 写入档位；幂等：订单已 paid 直接返回）
+ * v2.5.0：发货前须由调用方完成金额校验（transaction.amount.total === order.totalFee） */
+async function deliverOrder(order, transactionId) {
   if (order.status === 'paid') return { delivered: false };
   const now = Date.now();
   await db.collection('orders').doc(order._id).update({
     data: {
       status: 'paid',
       paidAt: now,
-      wxOrderId: wxOrderId || order.wxOrderId || '',
+      transactionId: transactionId || order.transactionId || '',
       updatedAt: now
     }
   });
@@ -155,50 +191,22 @@ async function deliverOrder(order, wxOrderId) {
   return { delivered: true };
 }
 
-/** 获取接口调用凭证（官方 /cgi-bin/stable_token；同一 grant_type 有效期内重复调用返回同一 token，
- * 无需持久缓存；WX_APP_SECRET 与 code2Session 共用） */
-async function getAccessToken() {
-  const body = JSON.stringify({
-    grant_type: 'client_credential',
-    appid: process.env.WX_APPID || 'wx39b06c23f0c0b71e',
-    secret: WX_APP_SECRET
-  });
-  const res = await httpJson('/cgi-bin/stable_token', { method: 'POST', body });
-  if (!res || !res.access_token) {
-    throw new Error('STABLE_TOKEN_FAILED: ' + JSON.stringify(res).slice(0, 160));
-  }
-  return res.access_token;
+/** 查单（官方 GET /v3/pay/partner/transactions/out-trade-no/{out_trade_no}?sp_mchid=&sub_mchid=）
+ * trade_state 枚举：SUCCESS 已支付 / REFUND 已退款 / NOTPAY 未支付 / CLOSED 已关闭 /
+ * USERPAYING 用户支付中 / REVOKED 已撤销 / PAYERROR 支付失败 */
+async function queryWxPayOrder(outTradeNo) {
+  const query = `?sp_mchid=${encodeURIComponent(SP_MCHID)}&sub_mchid=${encodeURIComponent(SUB_MCHID)}`;
+  const path = `/v3/pay/partner/transactions/out-trade-no/${encodeURIComponent(outTradeNo)}${query}`;
+  const { status, json, raw } = await mchRequest('GET', path);
+  const state = json && json.trade_state ? String(json.trade_state).toUpperCase() : '';
+  const paid = status === 200 && state === 'SUCCESS';
+  console.info('[member] 查单应答:', status, raw.slice(0, 400));
+  return { status, json, raw, paid, state };
 }
 
-/** 兜底查单（官方 POST /xpay/query_order?access_token=ACCESS_TOKEN&pay_sig=PAY_SIG，
- * pay_sig = HMAC-SHA256(AppKey, '/xpay/query_order&' + body)）
- * v2.1.7 根因修复：
- *   1. 此前缺少必填的 access_token 查询参数，请求直接被拒（errcode≠0），查单永远判「未支付」；
- *   2. 返回的 order.status 为数字枚举（2=已支付待发货 3=发货中 4=已发货），此前按字符串
- *      PAID/SUCCESS 匹配永远不中——MP 后台显示「未发货」即 status=2，必须视为已支付并补发货；
- *   3. 微信内部单号字段为 wx_order_id（此前误取不存在的 mch_order_no）。
- * 未判定为已支付时在返回中携带平台原始应答摘要（provider），供前端与日志定位 */
-const PAID_ORDER_STATUS = new Set([2, 3, 4]);
+// ==================== 退款 ====================
 
-async function queryXpayOrder(openid, outTradeNo) {
-  const accessToken = await getAccessToken();
-  const body = JSON.stringify({ openid, env: 0, order_id: outTradeNo });
-  const paySig = hmacSha256(APP_KEY, '/xpay/query_order&' + body);
-  const res = await httpJson(
-    `/xpay/query_order?access_token=${encodeURIComponent(accessToken)}&pay_sig=${paySig}`,
-    { method: 'POST', body }
-  );
-  const order = res && res.order;
-  const status = order && order.status !== undefined && order.status !== null ? Number(order.status) : NaN;
-  const paid = !!(res && res.errcode === 0 && !isNaN(status) && PAID_ORDER_STATUS.has(status));
-  console.info('[member] query_order 原始应答:', JSON.stringify(res).slice(0, 500));
-  return { res, paid, status };
-}
-
-// ==================== v2.2.0：售后退款 ====================
-
-/** 退款档位还原：members.tier = 该用户剩余已支付订单（不含退款中/已退款/未支付）中的最高档位；
- * 无剩余已支付订单 → free。自动覆盖「VIP 升级 SVIP 退款后回到 VIP」「全额购买退款后回到 free」等场景 */
+/** 退款档位还原：members.tier = 该用户剩余已支付订单（不含退款中/已退款/未支付）中的最高档位 */
 async function restoreMemberTier(openid) {
   const RANK = { free: 0, vip: 1, svip: 2 };
   let tier = 'free';
@@ -223,63 +231,60 @@ async function restoreMemberTier(openid) {
   return tier;
 }
 
-/** 「退款中」订单向平台复核最新状态（query_order status 枚举：5=商户侧扣款完成（退款在途）/
- * 7=退款失败 / 8=用户侧收款完成（退款最终成功）），并回写订单状态 */
+/** 退款单查询（官方 GET /v3/refund/partner/refunds/out-refund-no/{out_refund_no}?sub_mchid=&sp_mchid=）
+ * status 枚举：SUCCESS 退款成功 / PROCESSING 退款处理中 / ABNORMAL 退款异常 / CLOSED 退款关闭 */
+async function queryWxRefundOrder(outRefundNo) {
+  const query = `?sub_mchid=${encodeURIComponent(SUB_MCHID)}&sp_mchid=${encodeURIComponent(SP_MCHID)}`;
+  const path = `/v3/refund/partner/refunds/out-refund-no/${encodeURIComponent(outRefundNo)}${query}`;
+  const { status, json, raw } = await mchRequest('GET', path);
+  const state = json && json.status ? String(json.status).toUpperCase() : '';
+  console.info('[member] 退款单查询应答:', status, raw.slice(0, 400));
+  return { status, json, state };
+}
+
+/** 「退款中」订单向平台复核最新状态并回写订单（用户重进页面即可看到退款进度） */
 async function refreshRefundStatus(order) {
+  if (!order.refundOrderId) return order.status === 'refunded' ? 'refunded' : 'refunding';
   try {
-    const { res } = await queryXpayOrder(order.openid, order.outTradeNo);
-    const st = res && res.order ? Number(res.order.status) : NaN;
+    const { state } = await queryWxRefundOrder(order.refundOrderId);
     const now = Date.now();
-    if (st === 8) {
+    if (state === 'SUCCESS') {
       await db.collection('orders').doc(order._id).update({
-        data: {
-          status: 'refunded',
-          refundedAt: now,
-          refundFee: Number((res.order && res.order.refund_fee) || 0) || order.totalFee,
-          updatedAt: now
-        }
+        data: { status: 'refunded', refundedAt: now, updatedAt: now }
       });
       return 'refunded';
     }
-    if (st === 7) {
-      await db.collection('orders').doc(order._id).update({ data: { status: 'refund_failed', updatedAt: now } });
+    if (state === 'ABNORMAL' || state === 'CLOSED') {
+      await db.collection('orders').doc(order._id).update({
+        data: { status: 'refund_failed', updatedAt: now }
+      });
       return 'refund_failed';
     }
-    return 'refunding'; // 其余状态（含 5）视为退款任务进行中
+    return 'refunding';
   } catch (e) {
     console.warn('[member] 退款状态复核失败：', e.message);
     return 'refunding';
   }
 }
 
-/** 发起退款任务（官方 POST /xpay/refund_order?access_token=ACCESS_TOKEN&pay_sig=PAY_SIG，
- * pay_sig = HMAC-SHA256(AppKey, '/xpay/refund_order&' + body)）。
- * 注意：该接口仅「启动」退款任务，最终结果须经 query_order 复核（refreshRefundStatus）；
- * left_fee 必须与查单返回一致，否则报 268490016 */
-async function refundXpayOrder(openid, outTradeNo, leftFee, reasonText) {
-  const accessToken = await getAccessToken();
-  // 退款单号：8–32 位、仅字母/数字/_/-（LDWR + 时间戳 + 3 位随机）
-  const refundOrderId = `LDWR${Date.now()}${Math.floor(Math.random() * 1000)
+/** 发起退款（官方 POST /v3/refund/partner/refunds；全额退款 refund = total） */
+async function refundWxPayOrder(outTradeNo, totalFee, reasonText) {
+  // 退款单号：8–64 位、仅字母/数字/_/-
+  const outRefundNo = `LDWR${Date.now()}${Math.floor(Math.random() * 1000)
     .toString()
-    .padStart(3, '0')}`.slice(0, 32);
-  const body = JSON.stringify({
-    openid,
-    order_id: outTradeNo,
-    refund_order_id: refundOrderId,
-    left_fee: leftFee,
-    refund_fee: leftFee, // 全额退款（0, left_fee]
-    biz_meta: String(reasonText || '').slice(0, 200), // 用户自述退款原因（官方 refund_reason 仅支持固定枚举）
-    refund_reason: '3', // 枚举：3-意愿问题，用户主动退款
-    req_from: '2', // 2-用户自己发起退款流程
-    env: 0
-  });
-  const paySig = hmacSha256(APP_KEY, '/xpay/refund_order&' + body);
-  const res = await httpJson(
-    `/xpay/refund_order?access_token=${encodeURIComponent(accessToken)}&pay_sig=${paySig}`,
-    { method: 'POST', body }
-  );
-  console.info('[member] refund_order 原始应答:', JSON.stringify(res).slice(0, 500));
-  return { res, refundOrderId };
+    .padStart(3, '0')}`.slice(0, 64);
+  const body = {
+    sp_mchid: SP_MCHID,
+    sub_mchid: SUB_MCHID,
+    out_trade_no: outTradeNo,
+    out_refund_no: outRefundNo,
+    amount: { refund: totalFee, total: totalFee, currency: 'CNY' }
+  };
+  if (reasonText) body.reason = String(reasonText).slice(0, 80);
+  if (NOTIFY_URL) body.notify_url = NOTIFY_URL;
+  const { status, json, raw } = await mchRequest('POST', '/v3/refund/partner/refunds', body);
+  console.info('[member] refund 应答:', status, raw.slice(0, 400));
+  return { status, json, outRefundNo };
 }
 
 exports.main = async (event = {}) => {
@@ -287,14 +292,20 @@ exports.main = async (event = {}) => {
   const action = event.action || 'getMember';
 
   if (action === 'ping') {
+    const c = REQUIRED_CONFIG();
     return {
       code: 'OK',
-      channel: 'virtual-pay',
-      mode: 'short_series_goods',
-      hasOfferId: !!OFFER_ID,
-      hasAppKey: !!APP_KEY,
-      hasAppSecret: !!WX_APP_SECRET,
-      products: PRODUCT_IDS,
+      channel: 'wechatpay-partner',
+      mode: APPID_MODE,
+      hasSpMchid: !!c.spMchid,
+      hasSubMchid: !!c.subMchid,
+      hasSpAppid: !!c.spAppid,
+      hasMchSerial: !!c.mchSerial,
+      hasPrivateKey: !!c.privateKey,
+      hasApiv3Key: !!c.apiv3Key,
+      hasNotifyUrl: !!c.notifyUrl,
+      configured: isConfigured(),
+      prices: { vip: TIERS.vip.totalFee, svip: TIERS.svip.totalFee },
       collections: ['members', 'orders']
     };
   }
@@ -308,15 +319,15 @@ exports.main = async (event = {}) => {
     return { code: 'OK', tier };
   }
 
-  // ---------- 虚拟支付下单：生成签名 payData 供前端 wx.requestVirtualPayment ----------
+  // ---------- 服务商模式 JSAPI 下单：返回 wx.requestPayment 拉起参数 ----------
   if (action === 'createOrder') {
     const tier = event.tier;
     if (!TIERS[tier]) {
       return { code: 'BAD_PARAM', message: '无效的会员档位' };
     }
-    if (!OFFER_ID || !APP_KEY || !WX_APP_SECRET) {
-      console.error('[member] 虚拟支付凭据缺失（VP_OFFER_ID / VP_APP_KEY / WX_APP_SECRET）');
-      return { code: 'NOT_CONFIGURED', message: '虚拟支付开通配置中，请稍后再试' };
+    if (!isConfigured()) {
+      console.error('[member] 服务商模式凭据缺失：', JSON.stringify(REQUIRED_CONFIG()).replace(/:"[^"]+"/g, ':"***"'));
+      return { code: 'NOT_CONFIGURED', message: '支付能力开通配置中，请稍后再试' };
     }
     // 已开通同档位或更高档位：无需重复购买（SVIP 为最高档）
     const current = await contextTier(OPENID);
@@ -326,27 +337,10 @@ exports.main = async (event = {}) => {
         message: current === 'svip' ? '已开通 SVIP，无需重复开通' : '已开通该档位'
       };
     }
-    if (!event.jsCode) {
-      return { code: 'BAD_PARAM', message: '缺少登录凭据（jsCode），请重试' };
-    }
-    // 实时换 session_key（用于用户态签名 signature）
-    let sessionKey = '';
-    try {
-      const session = await code2Session(event.jsCode);
-      sessionKey = session.session_key;
-      if (session.openid && session.openid !== OPENID) {
-        return { code: 'BAD_PARAM', message: '登录凭据与当前用户不符，请重试' };
-      }
-    } catch (e) {
-      console.error('[member] code2Session 失败：', e.message);
-      return { code: 'SIGN_ERROR', message: '支付初始化失败，请重试' };
-    }
-    const cfg = TIERS[tier];
-    // v2.2.0：VIP 升级 SVIP 补差价——改用升级道具（价格/道具 ID 均须与 MP 后台一致）
+    // v2.2.0 起：VIP 升级 SVIP 仅补差价（升级单金额 = SVIP 价 − VIP 价，权益直接覆盖）
     const isUpgrade = tier === 'svip' && current === 'vip';
-    const productId = isUpgrade ? PRODUCT_IDS.svipUpgrade : PRODUCT_IDS[tier];
-    const totalFee = isUpgrade ? SVIP_UPGRADE_FEE : cfg.totalFee;
-    // 业务单号：8–32 位、唯一、不以下划线开头（官方要求）
+    const totalFee = isUpgrade ? TIERS.svip.totalFee - TIERS.vip.totalFee : TIERS[tier].totalFee;
+    // 业务单号：8–32 位、仅字母/数字/_/-、不以下划线开头（官方要求）
     const outTradeNo = `LDW${Date.now()}${Math.floor(Math.random() * 1000)
       .toString()
       .padStart(3, '0')}`.slice(0, 32);
@@ -358,9 +352,8 @@ exports.main = async (event = {}) => {
           tier,
           totalFee,
           upgrade: isUpgrade,
-          payMode: 'once',
-          payChannel: 'virtual',
-          productId,
+          payMode: 'jsapi',
+          payChannel: 'wechatpay',
           outTradeNo,
           status: 'created',
           createdAt: Date.now()
@@ -371,38 +364,56 @@ exports.main = async (event = {}) => {
       console.error('[member] 订单登记失败：', e.message);
       return { code: 'DB_ERROR', message: '订单登记失败' };
     }
-    // signData：固定键序 JSON 串（官方要求，不得格式化/改键序）
-    const signData = JSON.stringify({
-      offerId: OFFER_ID,
-      buyQuantity: 1,
-      env: 0,
-      currencyType: 'CNY',
-      productId,
-      goodsPrice: totalFee,
-      outTradeNo,
+    // JSAPI 下单（服务商模式）：sub_appid 仅在「小程序 AppID 绑定特约商户」时携带
+    const orderBody = {
+      sp_appid: SP_APPID,
+      sp_mchid: SP_MCHID,
+      sub_mchid: SUB_MCHID,
+      description: `老登衣柜会员${isUpgrade ? '升级补差价' : ''}`,
+      out_trade_no: outTradeNo,
+      notify_url: NOTIFY_URL,
+      amount: { total: totalFee, currency: 'CNY' },
       attach: JSON.stringify({ tier, openid: OPENID, upgrade: isUpgrade })
-    });
+    };
+    if (APPID_MODE === 'sub') {
+      orderBody.sub_appid = MINI_APPID;
+      orderBody.payer = { sub_openid: OPENID };
+    } else {
+      orderBody.payer = { sp_openid: OPENID };
+    }
     try {
-      const paySig = hmacSha256(APP_KEY, 'requestVirtualPayment&' + signData);
-      const signature = hmacSha256(sessionKey, signData);
+      const { status, json } = await mchRequest('POST', '/v3/pay/partner/transactions/jsapi', orderBody);
+      if (status !== 200 || !json || !json.prepay_id) {
+        console.error('[member] JSAPI 下单失败:', status, JSON.stringify(json || {}).slice(0, 400));
+        return {
+          code: 'PAY_ERROR',
+          orderId,
+          message: '下单失败，请稍后重试',
+          provider: { status, code: json && json.code, msg: json && json.message }
+        };
+      }
+      // 拉起支付签名（官方「小程序调起支付」：appid/时间戳/随机串/prepay_id 五段式，商户私钥 RSA-SHA256）
+      const timeStamp = String(Math.floor(Date.now() / 1000));
+      const nonceStr = randStr(32);
+      const packageVal = `prepay_id=${json.prepay_id}`;
+      const paySign = signRSA(`${PAY_APPID}\n${timeStamp}\n${nonceStr}\n${packageVal}\n`);
       return {
         code: 'OK',
         orderId,
-        payData: { signData, mode: 'short_series_goods', paySig, signature }
+        payData: { timeStamp, nonceStr, package: packageVal, signType: 'RSA', paySign }
       };
     } catch (e) {
-      console.error('[member] 签名失败：', e.message);
-      return { code: 'SIGN_ERROR', orderId, message: '支付签名失败，请重试' };
+      console.error('[member] 下单请求异常：', e.message);
+      return { code: 'PAY_ERROR', orderId, message: '下单请求异常，请稍后重试' };
     }
   }
 
   // ---------- 兜底查单：发货推送丢失时前端调用，查到已支付即补发货 ----------
-  // v2.1.8：orderId 缺省时自动定位该用户最近一笔未完成订单（7 天内）——覆盖暂存单号被误清、
-  // 换设备等场景；响应携带订单档位 tier，供前端以该档位为门槛轮询生效（修复 SVIP 被
-  // 已有 VIP 误判为开通成功的竞态）
+  // orderId 缺省时自动定位该用户最近一笔未完成订单（7 天内）；响应携带订单档位 tier，
+  // 供前端以该档位为门槛轮询生效（修复 SVIP 被已有 VIP 误判为开通成功的竞态）
   if (action === 'queryOrder') {
-    if (!OFFER_ID || !APP_KEY) {
-      return { code: 'NOT_CONFIGURED', message: '虚拟支付开通配置中' };
+    if (!isConfigured()) {
+      return { code: 'NOT_CONFIGURED', message: '支付能力开通配置中' };
     }
     let order = null;
     try {
@@ -432,23 +443,28 @@ exports.main = async (event = {}) => {
       return { code: 'OK', delivered: false, tier: order.tier, message: '订单已完成' };
     }
     try {
-      const { paid, status, res } = await queryXpayOrder(order.openid, order.outTradeNo);
+      const { paid, json, state } = await queryWxPayOrder(order.outTradeNo);
       if (!paid) {
-        // v2.1.5：携带平台原始应答摘要，便于前端定位（签名错误 / 状态未到已支付 / 凭据错误）
         return {
           code: 'NOT_PAID',
           message: '订单未支付完成',
           tier: order.tier,
-          status: isNaN(status) ? '' : status,
-          provider: {
-            errcode: res && res.errcode,
-            errmsg: String((res && res.errmsg) || '').slice(0, 120),
-            orderRaw: res && res.order ? JSON.stringify(res.order).slice(0, 300) : ''
-          }
+          tradeState: state,
+          provider: { tradeStateDesc: json && json.trade_state_desc }
         };
       }
-      const wxOrderId = (res.order && res.order.wx_order_id) || '';
-      const { delivered } = await deliverOrder(order, wxOrderId);
+      // 发货前金额校验（防回调/查单数据被篡改）
+      const paidTotal = json && json.amount ? Number(json.amount.total) : NaN;
+      if (isNaN(paidTotal) || paidTotal !== Number(order.totalFee)) {
+        console.error('[member] 查单金额与订单不一致:', paidTotal, order.totalFee);
+        return {
+          code: 'AMOUNT_MISMATCH',
+          tier: order.tier,
+          message: '订单金额校验失败，请联系开发者处理'
+        };
+      }
+      const transactionId = (json && json.transaction_id) || '';
+      const { delivered } = await deliverOrder(order, transactionId);
       return { code: 'OK', delivered, tier: order.tier, message: delivered ? '已补发货' : '订单已完成' };
     } catch (e) {
       console.error('[member] 查单失败：', e.message);
@@ -456,7 +472,7 @@ exports.main = async (event = {}) => {
     }
   }
 
-  // ---------- v2.2.0：订单列表（售后卡展示 + 退款状态复核） ----------
+  // ---------- 订单列表（售后卡展示 + 退款状态复核） ----------
   if (action === 'listOrders') {
     try {
       const res = await db
@@ -469,7 +485,6 @@ exports.main = async (event = {}) => {
       for (const o of res.data || []) {
         let status = o.status;
         if (status === 'refunding') {
-          // 退款中订单顺带向平台复核最新结果并回写（用户重进页面即可看到退款进度）
           status = await refreshRefundStatus(o);
         }
         out.push({
@@ -492,14 +507,14 @@ exports.main = async (event = {}) => {
     }
   }
 
-  // ---------- v2.2.0：申请退款（原因必填；受理后档位自动还原，金额原路退回） ----------
+  // ---------- 申请退款（原因必填；受理后档位自动还原，金额原路退回） ----------
   if (action === 'refundOrder') {
     const reason = String(event.reason || '').trim();
     if (!reason) {
       return { code: 'BAD_PARAM', message: '请填写退款原因' };
     }
-    if (!OFFER_ID || !APP_KEY || !WX_APP_SECRET) {
-      return { code: 'NOT_CONFIGURED', message: '虚拟支付开通配置中' };
+    if (!isConfigured()) {
+      return { code: 'NOT_CONFIGURED', message: '支付能力开通配置中' };
     }
     // 定位订单：orderId 优先（校验归属），缺省取最近一笔已支付订单
     let order = null;
@@ -535,71 +550,61 @@ exports.main = async (event = {}) => {
     if (order.status !== 'paid' && order.status !== 'refund_failed') {
       return { code: 'BAD_PARAM', message: '订单不可退款' };
     }
-    // 查单：确认支付状态 + 取 left_fee（官方要求与查单一致）/ wx_order_id
-    let leftFee = 0;
-    let wxOrderId = '';
+    // 查单：确认支付状态与实付金额（全额退款 refund = total）
+    let transactionId = '';
+    let totalFee = Number(order.totalFee) || 0;
     try {
-      const { paid, res } = await queryXpayOrder(order.openid, order.outTradeNo);
-      const platformOrder = res && res.order;
-      if (platformOrder) {
-        wxOrderId = platformOrder.wx_order_id || '';
-        leftFee = Number(platformOrder.left_fee);
-        const st = Number(platformOrder.status);
-        if (st === 8) {
-          // 平台侧退款已完成（此前已发起）：直接对账回写并还原档位
-          const now = Date.now();
-          const refundFee = Number(platformOrder.refund_fee) || order.totalFee;
-          await db.collection('orders').doc(order._id).update({
-            data: { status: 'refunded', refundedAt: now, refundFee, updatedAt: now }
-          });
-          const restoredTier = await restoreMemberTier(order.openid);
-          return { code: 'OK', refundState: 'refunded', refundFee, restoredTier };
-        }
-        if (st === 5) {
-          // 商户侧扣款完成（退款任务已在途）：标记退款中并还原档位
-          await db.collection('orders').doc(order._id).update({
-            data: { status: 'refunding', updatedAt: Date.now() }
-          });
-          const restoredTier = await restoreMemberTier(order.openid);
-          return { code: 'OK', refundState: 'refunding', restoredTier, message: '退款处理中' };
-        }
-        if (isNaN(leftFee) || leftFee <= 0) {
-          leftFee = Number(platformOrder.paid_fee) || order.totalFee;
-        }
+      const { paid, json, state } = await queryWxPayOrder(order.outTradeNo);
+      if (json) transactionId = json.transaction_id || '';
+      if (state === 'REFUND') {
+        // 平台侧该单已处于退款流程（此前已发起但未落库）：标记退款中并还原档位
+        await db.collection('orders').doc(order._id).update({
+          data: { status: 'refunding', updatedAt: Date.now() }
+        });
+        const restoredTier = await restoreMemberTier(order.openid);
+        return { code: 'OK', refundState: 'refunding', restoredTier, message: '退款处理中' };
       }
       if (!paid) {
         return { code: 'NOT_PAID', message: '订单未支付完成，无法退款' };
       }
-      if (isNaN(leftFee) || leftFee <= 0) leftFee = order.totalFee;
+      const wxTotal = json && json.amount ? Number(json.amount.total) : NaN;
+      if (!isNaN(wxTotal) && wxTotal > 0) totalFee = wxTotal;
     } catch (e) {
       console.error('[member] 退款前查单失败：', e.message);
       return { code: 'QUERY_ERROR', message: '退款初始化失败，请稍后重试' };
     }
-    // 发起退款任务（errcode 0 受理；268490014 = 退款操作已在进行中，等同受理）
+    // 发起退款任务（HTTP 200 受理；重复退款单号/已在退款中会返回 4xx 错误码）
     try {
-      const { res } = await refundXpayOrder(order.openid, order.outTradeNo, leftFee, reason);
-      if (res && (res.errcode === 0 || res.errcode === 268490014)) {
+      const { status, json, outRefundNo } = await refundWxPayOrder(order.outTradeNo, totalFee, reason);
+      if (status === 200 && json) {
+        const wxRefundState = String(json.status || '').toUpperCase();
         const now = Date.now();
+        const finalRefunded = wxRefundState === 'SUCCESS';
         await db.collection('orders').doc(order._id).update({
           data: {
-            status: 'refunding',
-            refundOrderId: res.refund_order_id || '',
-            refundWxOrderId: res.refund_wx_order_id || '',
-            refundFee: leftFee,
+            status: finalRefunded ? 'refunded' : 'refunding',
+            refundOrderId: json.out_refund_no || outRefundNo,
+            transactionId: json.transaction_id || transactionId || '',
+            refundFee: Number(json.amount && json.amount.refund) || totalFee,
             refundReason: reason,
             refundAcceptedAt: now,
-            updatedAt: now,
-            ...(wxOrderId ? { wxOrderId } : {})
+            ...(finalRefunded ? { refundedAt: now } : {}),
+            updatedAt: now
           }
         });
         const restoredTier = await restoreMemberTier(order.openid);
-        return { code: 'OK', refundState: 'refunding', refundFee: leftFee, restoredTier };
+        return {
+          code: 'OK',
+          refundState: finalRefunded ? 'refunded' : 'refunding',
+          refundFee: totalFee,
+          restoredTier
+        };
       }
-      console.error('[member] refund_order 失败:', res && res.errcode, res && res.errmsg);
+      console.error('[member] refund 失败:', status, JSON.stringify(json || {}).slice(0, 400));
       return {
         code: 'REFUND_FAILED',
-        message: '退款发起失败：' + ((res && res.errmsg) || '平台异常'),
-        provider: { errcode: res && res.errcode, errmsg: res && res.errmsg }
+        message: '退款发起失败：' + ((json && json.message) || '平台异常'),
+        provider: { status, code: json && json.code, msg: json && json.message }
       };
     } catch (e) {
       console.error('[member] 退款请求异常：', e.message);
