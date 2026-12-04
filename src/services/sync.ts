@@ -4,11 +4,15 @@
  *   2. 全量快照上下行（pull / push，乐观锁 baseVersion）；
  *   3. 实体合并（设计方案 5.5：按 id 合并、updatedAt 新者胜、计数器取 max、集合取并集、合并原子化）；
  *   4. 同步范围裁剪（4.4：所选衣橱 + 衣物/日记/备选/身体数据/计数器 + 全局自定义项/品牌/场景 + 会员用量计数；
- *      明日穿搭勾选、推荐缓存、推荐产物、城市不上云；v1.19.0 起用量计数（含每日推荐套数）上云）；
- *   5. v2.3.0 手工同步：小程序运行期间不自动同步——3s 防抖上行与回前台自动同步已移除；
- *      登录仅同步会员信息（openid/档位/额度/用量容量），并比对本地与云端数据版本，
- *      本地不是最新版时提示用户是否同步；数据同步一律由用户手动触发，
- *      「立即同步」先由用户选择同步策略：智能合并 / 云端覆盖本机 / 本机覆盖云端；
+ *      推荐缓存、推荐产物、城市不上云；v1.19.0 起用量计数（含每日推荐套数）上云；
+ *      v2.4.0 起明日穿搭勾选随快照上云（按衣橱取并集合并））；
+ *   5. v2.4.0 恢复自动同步（v2.3.0 曾改为纯手工策略同步——登录成功不再自动同步数据、
+ *      防抖上行与回前台同步被移除，表现为「登录后云同步无动静」，本次全部恢复）：
+ *      登录成功（档位有云同步权益且开关开启）后自动执行全量同步一轮；
+ *      store 打脏后 3s 防抖自动上行；回到前台自动同步；
+ *      同步失败指数退避自动重试（网络波动不丢数据，脏标记保留直至上行成功）。
+ *      保留既有防护：删除云端数据后 dirty=false 不自动重建；冲突待处理时自动路径跳过上行；
+ *      「立即同步」仍由用户选择同步策略：智能合并 / 云端覆盖本机 / 本机覆盖云端；
  *   6. 照片上传（衣物/日记/试穿照片，分批 5 张、路径去重、容量按档位约束、fileID 回填不打脏；
  *      v1.21.0 起试穿照片随同步上传——此前仅衣物/日记上传，快照内试穿照片为本地临时路径，
  *      换设备拉取、云端覆盖回写或微信清理临时文件后路径失效，导致试穿图片无法显示）；
@@ -67,6 +71,8 @@ export interface SnapshotData {
   currentWardrobeId: string;
   /** v2.2.7：删除墓碑（实体 id → 删除时间戳）。合并时据此跳过已删除实体，避免删除被并集复活 */
   deletedMarks?: Record<string, number>;
+  /** v2.4.0：明日穿搭勾选（key = 衣橱id，value = 衣物id 数组）随快照上云，合并按衣橱取并集 */
+  tomorrowOutfits?: Record<string, string[]>;
 }
 
 interface SyncState {
@@ -157,6 +163,11 @@ let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryCount = 0;
 let syncing = false;
 
+/** v2.4.0：同步失败自动重试（仅自动路径；指数退避，上限后停止等待用户手动触发；
+ * 脏标记保留不动，重试成功后随下一轮上行，网络波动不丢数据） */
+let syncRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let syncRetryCount = 0;
+
 /** v1.19.0：设备标识（本地生成并持久化；登录上报服务端登记为唯一活跃设备） */
 const getDeviceId = (): string => {
   try {
@@ -202,6 +213,11 @@ const normalizeSnapshot = (raw: Partial<SnapshotData> | null | undefined): Snaps
     deletedMarks:
       raw.deletedMarks && typeof raw.deletedMarks === 'object'
         ? (raw.deletedMarks as Record<string, number>)
+        : {},
+    // v2.4.0：旧快照无明日穿搭勾选字段
+    tomorrowOutfits:
+      raw.tomorrowOutfits && typeof raw.tomorrowOutfits === 'object'
+        ? (raw.tomorrowOutfits as Record<string, string[]>)
         : {}
   };
 };
@@ -270,7 +286,9 @@ export const buildSnapshotData = (s: LdwData, wardrobeIds?: string[]): SnapshotD
     // v2.2.7：删除墓碑随快照上行（只保留 30 天内的标记）
     deletedMarks: Object.fromEntries(
       Object.entries(s.deletedMarks || {}).filter(([, ts]) => ts >= Date.now() - 30 * 24 * 3600 * 1000)
-    )
+    ),
+    // v2.4.0：明日穿搭勾选随快照上云（全局勾选记录，不按衣橱裁剪）
+    tomorrowOutfits: s.tomorrowOutfits || {}
   };
 };
 
@@ -453,6 +471,27 @@ export const mergeSnapshot = (
     }
   });
 
+  // v2.4.0：明日穿搭勾选按衣橱取并集（勾选记录双向同步；被丢弃衣橱的勾选迁移到保留衣橱）
+  const mergedTomorrow: Record<string, string[]> = {};
+  const unionIds = (a: string[] | undefined, b: string[] | undefined): string[] => {
+    const seen = new Set(a || []);
+    return [...(a || []), ...((b || []).filter((v) => !seen.has(v)))];
+  };
+  const localTomorrow = local.tomorrowOutfits || {};
+  const remoteTomorrow = remote.tomorrowOutfits || {};
+  Object.keys(localTomorrow).forEach((wid) => {
+    mergedTomorrow[wid] = unionIds(localTomorrow[wid], remoteTomorrow[wid]);
+  });
+  Object.keys(remoteTomorrow).forEach((wid) => {
+    if (!mergedTomorrow[wid]) mergedTomorrow[wid] = [...(remoteTomorrow[wid] || [])];
+  });
+  adoptMap.forEach((keep, dropped) => {
+    if (mergedTomorrow[dropped]) {
+      mergedTomorrow[keep] = unionIds(mergedTomorrow[keep], mergedTomorrow[dropped]);
+      delete mergedTomorrow[dropped];
+    }
+  });
+
   // 当前衣橱：本地选择优先；本地值失效时回落（被丢弃衣橱跟随迁移到云端保留衣橱）
   const mergedIds = wardrobes.map((w) => w.id);
   const preferredCurrent = adoptMap.get(local.currentWardrobeId) || local.currentWardrobeId;
@@ -482,6 +521,8 @@ export const mergeSnapshot = (
       currentWardrobeId,
       // v2.2.7：墓碑并集随合并结果一同落地，下次上行同步到云端
       deletedMarks: mergedMarks,
+      // v2.4.0：明日穿搭勾选并集随合并结果落地
+      tomorrowOutfits: mergedTomorrow,
       ...patchSync
     },
     stats: {
@@ -585,37 +626,13 @@ export const loginAndSync = async (opts?: { fromManual?: boolean }): Promise<voi
       setSyncState({ status: 'disabled' });
       return;
     }
-    const meta = cur.syncMeta;
-    // v2.3.0：不再自动同步——仅更新状态条（开关开启且有未上行变更 = pending）
-    setSyncState({
-      status: cur.cloudSyncEnabled ? (meta.dirty ? 'pending' : 'ready') : 'disabled'
-    });
-    // v2.3.0：登录后检查本地与云端版本——云端比本机新（本机不是最新版）时提示用户是否同步
-    const remoteVersion = result.dataVersion || 0;
-    if (result.hasRemote && remoteVersion > meta.lastSyncedVersion && !opts?.fromManual) {
-      console.info(
-        '[Sync] 云端版本比本机新, cloud =', remoteVersion, 'local synced =', meta.lastSyncedVersion
-      );
-      const go = await new Promise<boolean>((resolve) => {
-        Taro.showModal({
-          title: '发现云端新数据',
-          content: '云端数据版本比本机更新，是否同步到本机？',
-          confirmText: '同步',
-          cancelText: '暂不同步',
-          success: (r) => resolve(!!r.confirm),
-          fail: () => resolve(false)
-        });
-      });
-      if (!go) {
-        console.info('[Sync] 用户选择暂不同步，本机数据保持现状');
-        return;
-      }
-      const strategy = await askSyncStrategy();
-      if (strategy) {
-        await syncOnce({ strategy, manual: true });
-      } else {
-        Taro.showToast({ title: '已取消同步', icon: 'none' });
-      }
+    // v2.4.0：登录成功即自动全量同步（恢复 v2.3.0 移除的登录同步链路）——
+    // 开关开启时自动执行一轮合并同步（pull 合并 → 照片上传 → push 上行），无需用户手动触发；
+    // 由「立即同步」调起（fromManual）时跳过，随后本就有用户选择的策略同步。
+    if (cur.cloudSyncEnabled && !opts?.fromManual) {
+      await syncOnce();
+    } else {
+      setSyncState({ status: 'disabled' });
     }
   } catch (e: any) {
     console.warn('[Sync] 登录失败（自动重试）:', e?.message || e);
@@ -647,6 +664,7 @@ const markSynced = (serverVersion: number) => {
     lastSyncedAt: Date.now()
   });
   setSyncState({ lastSyncedAt: Date.now() });
+  syncRetryCount = 0; // v2.4.0：上行成功后复位同步重试计数
 };
 
 /** 自定义选项按 dimension+value 去重合并（并集） */
@@ -690,6 +708,17 @@ const applyRemoteOverwrite = (remote: SnapshotData | null, remoteVersion: number
     favoriteBrands: Array.from(new Set([...(s.favoriteBrands || []), ...remote.favoriteBrands])),
     bodyProfiles: { ...s.bodyProfiles, ...remote.bodyProfiles },
     counters,
+    // v2.4.0：明日穿搭勾选全局并集，不随云端覆盖丢失本机勾选
+    tomorrowOutfits: (() => {
+      const merged: Record<string, string[]> = {};
+      const lt = s.tomorrowOutfits || {};
+      const rt = remote.tomorrowOutfits || {};
+      Object.keys({ ...lt, ...rt }).forEach((wid) => {
+        const seen = new Set(lt[wid] || []);
+        merged[wid] = [...(lt[wid] || []), ...((rt[wid] || []).filter((v) => !seen.has(v)))];
+      });
+      return merged;
+    })(),
     // v1.19.0：用量计数窗口一致取 max（单调递增），不随云端覆盖回退
     memberUsage: mergeMemberUsage(rolledUsage(s.memberUsage), remote.memberUsage),
     currentWardrobeId: ids.has(s.currentWardrobeId)
@@ -871,6 +900,7 @@ export const syncOnce = async (opts?: { strategy?: SyncStrategy; manual?: boolea
       }
       if (fetched && applyRemoteOverwrite(fetched.remote, fetched.version)) {
         syncing = false;
+        syncRetryCount = 0;
         setSyncState({ status: 'ready', hasRemote: true, errorMsg: '' });
         return true;
       }
@@ -892,6 +922,7 @@ export const syncOnce = async (opts?: { strategy?: SyncStrategy; manual?: boolea
       await uploadPendingPhotos();
       const ok = await pushSnapshot(true);
       syncing = false;
+      if (ok) syncRetryCount = 0;
       if (ok && useSyncStore.getState().status !== 'kicked') setSyncState({ status: 'ready' });
       return ok;
     }
@@ -910,6 +941,7 @@ export const syncOnce = async (opts?: { strategy?: SyncStrategy; manual?: boolea
       return false;
     }
     retryCount = 0;
+    syncRetryCount = 0;
     syncing = false;
     setSyncState({ status: 'ready' });
     return true;
@@ -918,20 +950,90 @@ export const syncOnce = async (opts?: { strategy?: SyncStrategy; manual?: boolea
     // v1.19.0：kicked 态不被 error 覆盖
     if (useSyncStore.getState().status === 'kicked') return false;
     console.warn('[Sync] 同步失败:', e?.message || e);
-    setSyncState({ status: 'error', errorMsg: e?.message || '同步失败' });
+    // v2.4.0：自动路径失败指数退避重试；手动路径保留 error 由用户决定重试时机
+    if (!opts?.manual) {
+      scheduleSyncRetry(e?.message || '同步失败');
+    } else {
+      setSyncState({ status: 'error', errorMsg: e?.message || '同步失败' });
+    }
     return false;
   }
 };
 
-/** v2.3.0：3s 防抖自动上行与 store 脏标记监听已移除——小程序运行期间除非用户手动同步，否则不自动同步。
- * 本地变更仅置脏（syncMeta.dirty），等待用户「立即同步」时按所选策略上行。 */
+/** 同步失败指数退避重试（v2.4.0；上限后停止，可从「我的 → 云同步」手动重试） */
+const scheduleSyncRetry = (msg: string): void => {
+  setSyncState({ status: 'error', errorMsg: `${msg}（将自动重试）` });
+  if (syncRetryCount >= MAX_RETRY) {
+    console.warn('[Sync] 同步重试已达上限，等待用户手动同步');
+    setSyncState({ errorMsg: `${msg}（自动重试已达上限，请手动同步）` });
+    return;
+  }
+  if (syncRetryTimer) clearTimeout(syncRetryTimer);
+  const delay = RETRY_BASE_MS * Math.pow(2, syncRetryCount);
+  syncRetryCount++;
+  syncRetryTimer = setTimeout(() => {
+    syncRetryTimer = null;
+    void syncOnce();
+  }, delay);
+};
 
-/** 回到前台：v2.3.0 起不再自动同步（保留入口兼容 app.tsx 调用，无动作） */
-export const onAppShow = (): void => {};
+/** v2.4.0：恢复 3s 防抖自动上行（v2.3.0 曾移除）——store commit 打脏后经订阅触发，
+ * 防抖期内状态置 pending（状态条可见「有变更待上行」），到期自动执行一轮合并同步。
+ * 保留 v2.2.6 防护：删除云端数据后 dirty=false，watcher 不触发、云端不自动重建。 */
+const PUSH_DEBOUNCE_MS = 3000;
+let pushTimer: ReturnType<typeof setTimeout> | null = null;
+let watcherRegistered = false;
 
-/** 应用启动：静默登录（仅同步会员信息；登录后如云端版本比本机新，会提示用户是否同步，见 loginAndSync） */
+/** 3s 防抖上行（store commit 打脏后经订阅触发） */
+export const schedulePush = (): void => {
+  if (!CLOUD_READY) return;
+  const s = useWardrobeStore.getState();
+  // v1.15.1：档位门控——free 不防抖上行（含开关残留纠正）
+  if (!canSync()) {
+    if (s.cloudSyncEnabled) s.setCloudSyncEnabled(false);
+    return;
+  }
+  if (!s.cloudSyncEnabled || !s.syncMeta.openid) return;
+  // v1.19.0：kicked 态不防抖上行
+  if (useSyncStore.getState().status === 'kicked') return;
+  if (pushTimer) clearTimeout(pushTimer);
+  setSyncState({ status: 'pending' });
+  pushTimer = setTimeout(() => {
+    pushTimer = null;
+    void syncOnce();
+  }, PUSH_DEBOUNCE_MS);
+};
+
+/** 监听 store 写操作（脏标记 → 防抖上行）；幂等，模块首次使用时注册。 */
+const registerWatcher = (): void => {
+  if (watcherRegistered) return;
+  watcherRegistered = true;
+  useWardrobeStore.subscribe((state, prev) => {
+    if (state.syncMeta.dirty && state.syncMeta.dataVersion !== prev.syncMeta.dataVersion) {
+      schedulePush();
+    }
+  });
+};
+
+/** 回到前台：注册脏标记监听；开关开启时立即同步一轮（v2.4.0 恢复，设计方案 5.4） */
+export const onAppShow = (): void => {
+  if (!CLOUD_READY) return;
+  registerWatcher();
+  const s = useWardrobeStore.getState();
+  if (!s.syncMeta.openid) return;
+  // v1.15.1：档位门控——free 不同步（含开关残留纠正）
+  if (!canSync()) {
+    if (s.cloudSyncEnabled) s.setCloudSyncEnabled(false);
+    return;
+  }
+  if (!s.cloudSyncEnabled) return;
+  void syncOnce();
+};
+
+/** 应用启动：注册脏标记监听 + 静默登录（登录成功且开关开启即自动全量同步，失败自动重试） */
 export const initSync = (): void => {
   if (!CLOUD_READY) return;
+  registerWatcher();
   void loginAndSync();
 };
 

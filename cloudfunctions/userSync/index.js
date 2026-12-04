@@ -108,8 +108,11 @@ exports.main = async (event = {}) => {
     const now = Date.now();
     let user = await getUser(OPENID);
     let reset = false;
-    if (user && !inGrace(user)) {
-      // 超过 30 天宽限：本地视为新用户（物理删除由 M3 定期任务执行，此处先重置口径）
+    // v2.4.0 修复（原 v1.15.0 起条件反了）：仅「已注销且超过 30 天宽限」才视为新用户重置。
+    // 此前写成 `if (user && !inGrace(user))`——普通用户（无 deletedAt）inGrace 恒为 false，
+    // 导致每次登录都把用户档案重置为 dataVersion:0，破坏乐观锁（快照 vN vs 档案 0），
+    // 冷启动后首次上行必 CONFLICT，靠冲突弹窗掩盖（表现为「经常出现数据冲突」）。
+    if (user && user.deletedAt && !inGrace(user)) {
       reset = true;
     }
     if (!user || reset) {

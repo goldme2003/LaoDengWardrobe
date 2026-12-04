@@ -335,9 +335,9 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
   };
 
   /** v1.15.0（R-5）：commit 统一入口。
-   * 同步范围内数据变更（衣橱/衣物/日记/自定义项/备选/身体数据/品牌/计数器/当前衣橱/自定义场景）
-   * 默认递增 dataVersion 并打脏标记，触发云端上行；
-   * 仅本地字段（明日穿搭勾选、推荐缓存、城市、会员用量、筛选预设等）传 opts.localOnly = true 跳过。 */
+   * 同步范围内数据变更（衣橱/衣物/日记/自定义项/备选/身体数据/品牌/计数器/当前衣橱/自定义场景/
+   * v2.4.0 起含明日穿搭勾选）默认递增 dataVersion 并打脏标记，触发云端上行；
+   * 仅本地字段（推荐缓存、城市、会员用量、筛选预设等）传 opts.localOnly = true 跳过。 */
   const commit = (partial: Partial<LdwData>, opts?: { localOnly?: boolean }) => {
     const localOnly = opts?.localOnly === true;
     const prev = get();
@@ -709,8 +709,8 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
       const wid = s.currentWardrobeId;
       const list = s.tomorrowOutfits[wid] || [];
       const next = list.includes(itemId) ? list.filter((v) => v !== itemId) : [...list, itemId];
-      // 明日穿搭勾选为「明日穿搭记录」，仅本地（设计方案 4.4），不参与云同步
-      commit({ tomorrowOutfits: { ...s.tomorrowOutfits, [wid]: next } }, { localOnly: true });
+      // v2.4.0：明日穿搭勾选随云同步上云，变更打脏触发自动上行（原为仅本地）
+      commit({ tomorrowOutfits: { ...s.tomorrowOutfits, [wid]: next } });
     },
 
     adoptTomorrowItems: (itemIds) => {
@@ -726,8 +726,8 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
         return;
       }
       console.info('[Store] 一键采纳推荐到明日穿搭, 新增件数 =', next.length - list.length);
-      // 明日穿搭勾选为「明日穿搭记录」，仅本地（设计方案 4.4），不参与云同步
-      commit({ tomorrowOutfits: { ...s.tomorrowOutfits, [wid]: next } }, { localOnly: true });
+      // v2.4.0：明日穿搭勾选随云同步上云，变更打脏触发自动上行（原为仅本地）
+      commit({ tomorrowOutfits: { ...s.tomorrowOutfits, [wid]: next } });
     },
 
     setWardrobeFilterPreset: (preset) => {
