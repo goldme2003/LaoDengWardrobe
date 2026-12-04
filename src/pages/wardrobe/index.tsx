@@ -98,6 +98,8 @@ const WardrobePage: React.FC = () => {
   // v1.1：侧边栏选中态同步独立节流
   const lastSyncTs = useRef(0);
   const windowHeight = useRef(667);
+  // v2.3.7：天气请求序号（过期响应丢弃守卫）
+  const weatherReqRef = useRef(0);
   useEffect(() => {
     try {
       windowHeight.current = Taro.getSystemInfoSync().windowHeight || 667;
@@ -152,17 +154,22 @@ const WardrobePage: React.FC = () => {
   const loadWeather = useCallback(async () => {
     // v2.3.3：出差模式未选定目的地时不查询（点击「出差天气」先弹城市选择框，选定后再查）
     if (mode === 'trip' && !tripCity) return;
+    // v2.3.7：请求序号守卫——切回当地时旧城市的先行请求可能晚于定位后的新请求返回，
+    // 过期响应直接丢弃，避免天气卡与推荐被旧城市结果覆盖
+    const reqId = ++weatherReqRef.current;
     setWeatherLoading(true);
     setWeatherFailed(false);
     setWeatherCity(activeCity);
     try {
       const info = await getWeather(activeCity);
+      if (reqId !== weatherReqRef.current) return;
       setWeather(info);
     } catch (e) {
+      if (reqId !== weatherReqRef.current) return;
       console.error('[Wardrobe] 天气加载失败', e);
       setWeatherFailed(true);
     } finally {
-      setWeatherLoading(false);
+      if (reqId === weatherReqRef.current) setWeatherLoading(false);
     }
   }, [activeCity, mode, tripCity]);
 
@@ -277,10 +284,14 @@ const WardrobePage: React.FC = () => {
         setWeatherFailed(false);
         setTripSheetSignal((s) => s + 1);
       } else {
+        // v2.3.7：切回当地天气时立即重新定位——出差期间可能已发生位置变化，
+        // 且定位成功后 setCity 会联动天气与推荐自动刷新（此前的 bug：仅刷新天气，
+        // 沿用切换前缓存的手动城市，导致「回到当地仍显示出差城市」）
+        refreshLocation();
         setWeatherTick((t) => t + 1);
       }
     },
-    [memberTier, memberUsage.tripUsed, recordTripUse, goMember]
+    [memberTier, memberUsage.tripUsed, recordTripUse, goMember, refreshLocation]
   );
 
   // v0.7.3：tabBar 选中色/文字色随当前衣橱主题联动（微信端经 setTabBarStyle 动态设置；
