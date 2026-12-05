@@ -38,7 +38,9 @@ interface RefundOrderItem {
  * v2.5.0：支付通道替换为「微信支付服务商模式 APIv3」——「立即开通」走 member.createOrder
  * （JSAPI 下单）→ wx.requestPayment（RSA 签名参数由服务端生成）拉起 → 轮询 getMember 确认档位生效；
  * 档位以云端 members（支付回调 payCallback 写入）为唯一权威，本地仅作展示缓存；
- * v2.2.1 的测试模式（本地切换档位）已移除，恢复真实支付链路。 */
+ * v2.2.1 的测试模式（本地切换档位）已移除，恢复真实支付链路。
+ * v2.5.1：requestPayment 报 `banned`（平台限制支付能力，已确认根因为小程序未发布正式版）时
+ * 展示明确中文指引弹窗，替代裸 errMsg。 */
 const MemberPage: React.FC = () => {
   const memberTier = useWardrobeStore((s) => s.memberTier);
   const setMemberTier = useWardrobeStore((s) => s.setMemberTier);
@@ -194,12 +196,26 @@ const MemberPage: React.FC = () => {
       const raw = String((e as { errMsg?: string })?.errMsg || (e as Error)?.message || '');
       console.error('[member] requestPayment fail:', raw);
       if (raw && !/cancel|取消/i.test(raw)) {
-        Taro.showModal({
-          title: '支付未完成',
-          content: raw.slice(0, 300),
-          showCancel: false,
-          confirmText: '知道了'
-        });
+        // v2.5.1：banned = 微信平台级限制支付能力（与订单/参数无关），给出明确中文指引而非裸 errMsg。
+        // 已确认根因：小程序（wx39b06c23f0c0b71e）仅体验版未发布正式版，平台检测到真实收款后限制支付能力。
+        if (/banned/i.test(raw)) {
+          Taro.showModal({
+            title: '支付能力暂不可用',
+            content:
+              `微信平台已限制本小程序的支付能力（requestPayment:fail banned），与订单及操作无关。\n` +
+              `最常见原因：小程序尚未发布正式版本（体验版不允许真实收款），正式版提审发布后即自动恢复，无需改代码。\n` +
+              `若已发布正式版仍受限，请到微信支付商户平台（pay.weixin.qq.com）查看违规/风控通知并申诉，或联系开发者 ${DEV_CONTACT_PHONE}。`,
+            showCancel: false,
+            confirmText: '知道了'
+          });
+        } else {
+          Taro.showModal({
+            title: '支付未完成',
+            content: raw.slice(0, 300),
+            showCancel: false,
+            confirmText: '知道了'
+          });
+        }
       } else {
         Taro.showToast({ title: '支付未完成', icon: 'none' });
       }
