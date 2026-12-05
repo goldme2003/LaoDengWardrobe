@@ -85,12 +85,45 @@ export interface LdwData {
    * 修复「本机删除衣物/日记/备选后，云同步 pull 合并按并集把已删除数据又加回来」的问题 */
   deletedMarks: Record<string, number>;
   /**
-   * v2.6.7：明日穿搭「取消勾选」墓碑（key = 衣橱id → 衣物id → 取消时间戳），随云同步上行——
+   * v2.6.7：明日穿搭勾选标记（key = 衣橱id → 衣物id → TomorrowMark），随云同步上行——
    * 修复「本机取消明日穿搭勾选后，云同步 pull/push 合并按并集把云端旧勾选加回来」的问题
-   * （勾选数组无删除表达，合并时据墓碑剔除已取消项；重新勾选同 id 时清除对应墓碑）
+   * （勾选数组无删除表达，合并时据标记剔除已取消项）。
+   * v2.6.8：重新加入时记录 addedAt——此前仅删除本地标记，压不过云端旧标记，刚加入的衣物
+   * 会在下一次同步合并时被再次剔除；现按「取消晚于加入才剔除」判定
    */
-  tomorrowRemovedMarks: Record<string, Record<string, number>>;
+  tomorrowRemovedMarks: Record<string, Record<string, TomorrowMark>>;
 }
+
+/** 明日穿搭勾选标记：removedAt = 最近一次取消时间；addedAt = 最近一次（重新）加入时间 */
+export interface TomorrowMark {
+  removedAt: number;
+  addedAt?: number;
+}
+
+/** v2.6.8：写入「取消勾选」标记（清除加入时间） */
+const setTomorrowRemoved = (
+  marks: Record<string, Record<string, TomorrowMark>>,
+  wid: string,
+  itemId: string
+): void => {
+  const widMarks = { ...(marks[wid] || {}) };
+  widMarks[itemId] = { removedAt: Date.now() };
+  marks[wid] = widMarks;
+};
+
+/** v2.6.8：写入「重新加入」标记（保留取消时间，供合并时比较先后） */
+const setTomorrowAdded = (
+  marks: Record<string, Record<string, TomorrowMark>>,
+  wid: string,
+  itemIds: string[]
+): void => {
+  const widMarks = { ...(marks[wid] || {}) };
+  const now = Date.now();
+  itemIds.forEach((itemId) => {
+    widMarks[itemId] = { removedAt: widMarks[itemId]?.removedAt || 0, addedAt: now };
+  });
+  marks[wid] = widMarks;
+};
 
 const initialData = (): LdwData => {
   const w: Wardrobe = {
@@ -165,6 +198,14 @@ const loadData = (): LdwData => {
       stored.tomorrowOutfits = stored.tomorrowOutfits || {};
       // v2.6.7：旧数据无明日穿搭取消勾选墓碑字段
       stored.tomorrowRemovedMarks = stored.tomorrowRemovedMarks || {};
+      // v2.6.8：v2.6.7 旧格式（数值时间戳）迁移为 { removedAt }
+      Object.keys(stored.tomorrowRemovedMarks).forEach((wid) => {
+        const m = stored.tomorrowRemovedMarks[wid] || {};
+        Object.keys(m).forEach((itemId) => {
+          const v = m[itemId] as unknown;
+          if (typeof v === 'number') m[itemId] = { removedAt: v };
+        });
+      });
       stored.wardrobeFilterPreset = null;
       // v1.9.0（F-19）：旧数据无会员字段，默认普通版；用量按天/月窗口滚动重置
       stored.memberTier = stored.memberTier || 'free';
@@ -587,7 +628,7 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
       let changed = false;
       Object.keys(s.tomorrowOutfits).forEach((wid) => {
         if ((s.tomorrowOutfits[wid] || []).includes(id)) {
-          marks[wid] = { ...(marks[wid] || {}), [id]: Date.now() };
+          setTomorrowRemoved(marks, wid, id);
           changed = true;
         }
       });
@@ -741,16 +782,11 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
       const list = s.tomorrowOutfits[wid] || [];
       const removing = list.includes(itemId);
       const next = removing ? list.filter((v) => v !== itemId) : [...list, itemId];
-      // v2.6.7：取消勾选写墓碑（防止云同步并集把勾选复活）；重新勾选清除墓碑
+      // v2.6.7：取消勾选写标记（防止云同步并集把勾选复活）
+      // v2.6.8：重新勾选记录加入时间（而非仅删本地标记——否则压不过云端旧标记，刚加入又被剔除）
       const marks = { ...(s.tomorrowRemovedMarks || {}) };
-      const widMarks = { ...(marks[wid] || {}) };
-      if (removing) {
-        widMarks[itemId] = Date.now();
-        marks[wid] = widMarks;
-      } else if (widMarks[itemId]) {
-        delete widMarks[itemId];
-        marks[wid] = widMarks;
-      }
+      if (removing) setTomorrowRemoved(marks, wid, itemId);
+      else setTomorrowAdded(marks, wid, [itemId]);
       // v2.4.0：明日穿搭勾选随云同步上云，变更打脏触发自动上行（原为仅本地）
       commit({ tomorrowOutfits: { ...s.tomorrowOutfits, [wid]: next }, tomorrowRemovedMarks: marks });
     },
@@ -768,21 +804,17 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
         return;
       }
       console.info('[Store] 一键采纳推荐到明日穿搭, 新增件数 =', next.length - list.length);
-      // v2.6.7：采纳即重新勾选，清除对应取消勾选墓碑
+      // v2.6.8：采纳即重新勾选，记录加入时间（见 toggleTomorrowItem 说明）
       const marks = { ...(s.tomorrowRemovedMarks || {}) };
-      const widMarks = { ...(marks[wid] || {}) };
-      let changed = false;
-      itemIds.forEach((id) => {
-        if (widMarks[id]) {
-          delete widMarks[id];
-          changed = true;
-        }
-      });
-      if (changed) marks[wid] = widMarks;
+      setTomorrowAdded(
+        marks,
+        wid,
+        next.filter((id) => !list.includes(id))
+      );
       // v2.4.0：明日穿搭勾选随云同步上云，变更打脏触发自动上行（原为仅本地）
       commit({
         tomorrowOutfits: { ...s.tomorrowOutfits, [wid]: next },
-        ...(changed ? { tomorrowRemovedMarks: marks } : {})
+        tomorrowRemovedMarks: marks
       });
     },
 

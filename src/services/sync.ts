@@ -31,7 +31,7 @@ import Taro from '@tarojs/taro';
 import { create } from 'zustand';
 import { CLOUD_READY } from '@/config/cloud';
 import { USER_SYNC_FN_NAME } from '@/config/cloud';
-import { useWardrobeStore, LdwData } from '@/store/useWardrobeStore';
+import { useWardrobeStore, LdwData, TomorrowMark } from '@/store/useWardrobeStore';
 import { tierOf, TIER_ORDER, MemberTier, MemberUsage, rolledUsage } from '@/services/entitlement';
 import {
   Wardrobe,
@@ -74,11 +74,60 @@ export interface SnapshotData {
   /** v2.4.0：明日穿搭勾选（key = 衣橱id，value = 衣物id 数组）随快照上云，合并按衣橱取并集 */
   tomorrowOutfits?: Record<string, string[]>;
   /**
-   * v2.6.7：明日穿搭「取消勾选」墓碑（key = 衣橱id → 衣物id → 取消时间戳）——
-   * 合并时勾选并集后据墓碑剔除已取消项，防止「本机取消勾选被云端旧数据复活」；重新勾选清除墓碑
+   * v2.6.7：明日穿搭勾选标记（key = 衣橱id → 衣物id → TomorrowMark）——
+   * 合并时勾选并集后据标记剔除已取消项，防止「本机取消勾选被云端旧数据复活」；
+   * v2.6.8：取消晚于加入才剔除（重新加入记录 addedAt，可压过旧的取消标记）
    */
-  tomorrowRemovedMarks?: Record<string, Record<string, number>>;
+  tomorrowRemovedMarks?: Record<string, Record<string, TomorrowMark>>;
 }
+
+type TomorrowMarks = Record<string, Record<string, TomorrowMark>>;
+
+/** v2.6.8：勾选标记解析——兼容 v2.6.7 旧格式（数值时间戳 = 仅 removedAt）；非法值返回 null */
+const toTomorrowMark = (v: unknown): TomorrowMark | null => {
+  if (v && typeof v === 'object') {
+    const o = v as Partial<TomorrowMark>;
+    if (typeof o.removedAt !== 'number' || o.removedAt <= 0) return null;
+    return {
+      removedAt: o.removedAt,
+      ...(typeof o.addedAt === 'number' && o.addedAt > 0 ? { addedAt: o.addedAt } : {})
+    };
+  }
+  return typeof v === 'number' && v > 0 ? { removedAt: v } : null;
+};
+
+/** v2.6.8：勾选标记并集（两端各项的 removedAt / addedAt 分别取较新值） */
+const unionTomorrowMarks = (a: TomorrowMarks | undefined, b: TomorrowMarks | undefined): TomorrowMarks => {
+  const out: TomorrowMarks = {};
+  const src = (m: TomorrowMarks | undefined, wid: string): Record<string, TomorrowMark> =>
+    (m || {})[wid] || {};
+  new Set([...Object.keys(a || {}), ...Object.keys(b || {})]).forEach((wid) => {
+    const m: Record<string, TomorrowMark> = {};
+    new Set([...Object.keys(src(a, wid)), ...Object.keys(src(b, wid))]).forEach((itemId) => {
+      const x = toTomorrowMark(src(a, wid)[itemId]);
+      const y = toTomorrowMark(src(b, wid)[itemId]);
+      if (!x && !y) return;
+      const addedAt = Math.max((x && x.addedAt) || 0, (y && y.addedAt) || 0);
+      m[itemId] = {
+        removedAt: Math.max((x && x.removedAt) || 0, (y && y.removedAt) || 0),
+        ...(addedAt > 0 ? { addedAt } : {})
+      };
+    });
+    if (Object.keys(m).length > 0) out[wid] = m;
+  });
+  return out;
+};
+
+/** v2.6.8：按勾选标记从勾选列表中原地剔除「取消晚于加入」的衣物 */
+const applyTomorrowMarks = (tomorrow: Record<string, string[]>, marks: TomorrowMarks): void => {
+  Object.entries(marks).forEach(([wid, m]) => {
+    if (!tomorrow[wid]) return;
+    tomorrow[wid] = tomorrow[wid].filter((itemId) => {
+      const mk = m[itemId];
+      return !mk || mk.removedAt <= (mk.addedAt || 0);
+    });
+  });
+};
 
 interface SyncState {
   status: SyncStatus;
@@ -224,11 +273,23 @@ const normalizeSnapshot = (raw: Partial<SnapshotData> | null | undefined): Snaps
       raw.tomorrowOutfits && typeof raw.tomorrowOutfits === 'object'
         ? (raw.tomorrowOutfits as Record<string, string[]>)
         : {},
-    // v2.6.7：旧快照无取消勾选墓碑字段
-    tomorrowRemovedMarks:
-      raw.tomorrowRemovedMarks && typeof raw.tomorrowRemovedMarks === 'object'
-        ? (raw.tomorrowRemovedMarks as Record<string, Record<string, number>>)
-        : {}
+    // v2.6.7：旧快照无取消勾选墓碑字段；v2.6.8：逐项解析（兼容旧数值格式，非法值丢弃）
+    tomorrowRemovedMarks: (() => {
+      const out: TomorrowMarks = {};
+      const rawMarks = raw.tomorrowRemovedMarks;
+      if (rawMarks && typeof rawMarks === 'object') {
+        Object.entries(rawMarks as Record<string, Record<string, unknown>>).forEach(([wid, m]) => {
+          if (!m || typeof m !== 'object') return;
+          const parsed: Record<string, TomorrowMark> = {};
+          Object.keys(m).forEach((itemId) => {
+            const mk = toTomorrowMark(m[itemId]);
+            if (mk) parsed[itemId] = mk;
+          });
+          if (Object.keys(parsed).length > 0) out[wid] = parsed;
+        });
+      }
+      return out;
+    })()
   };
 };
 
@@ -301,10 +362,16 @@ export const buildSnapshotData = (s: LdwData, wardrobeIds?: string[]): SnapshotD
     tomorrowOutfits: s.tomorrowOutfits || {},
     // v2.6.7：取消勾选墓碑随快照上行（30 天过期口径与 deletedMarks 一致）
     tomorrowRemovedMarks: Object.fromEntries(
-      Object.entries(s.tomorrowRemovedMarks || {}).map(([wid, m]) => [
-        wid,
-        Object.fromEntries(Object.entries(m || {}).filter(([, ts]) => ts >= Date.now() - 30 * 24 * 3600 * 1000))
-      ])
+      Object.entries(s.tomorrowRemovedMarks || {})
+        .map(([wid, m]) => [
+          wid,
+          Object.fromEntries(
+            Object.entries(m || {}).filter(
+              ([, mk]) => Math.max(mk.removedAt || 0, mk.addedAt || 0) >= Date.now() - 30 * 24 * 3600 * 1000
+            )
+          )
+        ])
+        .filter(([, m]) => Object.keys(m as object).length > 0)
     )
   };
 };
@@ -510,39 +577,20 @@ export const mergeSnapshot = (
       delete mergedTomorrow[dropped];
     }
   });
-  // v2.6.7：取消勾选墓碑并集（wid → itemId → max 时间戳），随后剔除对应勾选
-  const mergedRemovedMarks: Record<string, Record<string, number>> = {};
-  const unionMarks = (
-    a: Record<string, Record<string, number>> | undefined,
-    b: Record<string, Record<string, number>> | undefined
-  ) => {
-    Object.keys({ ...(a || {}), ...(b || {}) }).forEach((wid) => {
-      const ma = (a || {})[wid] || {};
-      const mb = (b || {})[wid] || {};
-      const m: Record<string, number> = { ...ma };
-      Object.keys(mb).forEach((itemId) => {
-        m[itemId] = Math.max(m[itemId] || 0, mb[itemId]);
-      });
-      if (Object.keys(m).length > 0) mergedRemovedMarks[wid] = m;
-    });
-  };
-  unionMarks(local.tomorrowRemovedMarks, remote.tomorrowRemovedMarks);
-  Object.keys(mergedRemovedMarks).forEach((wid) => {
-    if (mergedTomorrow[wid]) {
-      mergedTomorrow[wid] = mergedTomorrow[wid].filter((itemId) => !mergedRemovedMarks[wid][itemId]);
-    }
-  });
-  // v2.6.7：衣橱迁移时墓碑一并迁移到保留衣橱
+  // v2.6.7：取消勾选标记并集，随后剔除对应勾选
+  // v2.6.8：按时间戳判定（取消晚于加入才剔除）——仅做并集会让云端旧标记压过本机刚重新加入的衣物
+  let mergedRemovedMarks = unionTomorrowMarks(local.tomorrowRemovedMarks, remote.tomorrowRemovedMarks);
+  // v2.6.7：衣橱迁移时标记一并迁移到保留衣橱
   adoptMap.forEach((keep, dropped) => {
     if (mergedRemovedMarks[dropped]) {
-      const mk = mergedRemovedMarks[keep] || {};
-      Object.entries(mergedRemovedMarks[dropped]).forEach(([itemId, ts]) => {
-        mk[itemId] = Math.max(mk[itemId] || 0, ts);
-      });
-      mergedRemovedMarks[keep] = mk;
+      mergedRemovedMarks = {
+        ...mergedRemovedMarks,
+        ...unionTomorrowMarks({ [keep]: mergedRemovedMarks[keep] }, { [keep]: mergedRemovedMarks[dropped] })
+      };
       delete mergedRemovedMarks[dropped];
     }
   });
+  applyTomorrowMarks(mergedTomorrow, mergedRemovedMarks);
 
   // 当前衣橱：本地选择优先；本地值失效时回落（被丢弃衣橱跟随迁移到云端保留衣橱）
   const mergedIds = wardrobes.map((w) => w.id);
@@ -772,31 +820,13 @@ const applyRemoteOverwrite = (remote: SnapshotData | null, remoteVersion: number
         const seen = new Set(lt[wid] || []);
         merged[wid] = [...(lt[wid] || []), ...((rt[wid] || []).filter((v) => !seen.has(v)))];
       });
-      const marks: Record<string, Record<string, number>> = { ...(s.tomorrowRemovedMarks || {}) };
-      Object.entries(remote.tomorrowRemovedMarks || {}).forEach(([wid, m]) => {
-        const mm = { ...(marks[wid] || {}) };
-        Object.entries(m || {}).forEach(([itemId, ts]) => {
-          mm[itemId] = Math.max(mm[itemId] || 0, ts);
-        });
-        marks[wid] = mm;
-      });
-      Object.keys(marks).forEach((wid) => {
-        if (merged[wid]) merged[wid] = merged[wid].filter((itemId) => !marks[wid][itemId]);
-      });
+      // v2.6.8：按勾选标记（本地∪云端）剔除「取消晚于加入」的勾选
+      const marks = unionTomorrowMarks(s.tomorrowRemovedMarks, remote.tomorrowRemovedMarks);
+      applyTomorrowMarks(merged, marks);
       return merged;
     })(),
-    // v2.6.7：取消勾选墓碑并集落地（下次上行同步到云端）
-    tomorrowRemovedMarks: (() => {
-      const marks: Record<string, Record<string, number>> = { ...(s.tomorrowRemovedMarks || {}) };
-      Object.entries(remote.tomorrowRemovedMarks || {}).forEach(([wid, m]) => {
-        const mm = { ...(marks[wid] || {}) };
-        Object.entries(m || {}).forEach(([itemId, ts]) => {
-          mm[itemId] = Math.max(mm[itemId] || 0, ts);
-        });
-        marks[wid] = mm;
-      });
-      return marks;
-    })(),
+    // v2.6.7：勾选标记并集落地（下次上行同步到云端）
+    tomorrowRemovedMarks: unionTomorrowMarks(s.tomorrowRemovedMarks, remote.tomorrowRemovedMarks),
     // v1.19.0：用量计数窗口一致取 max（单调递增），不随云端覆盖回退
     memberUsage: mergeMemberUsage(rolledUsage(s.memberUsage), remote.memberUsage),
     currentWardrobeId: ids.has(s.currentWardrobeId)
