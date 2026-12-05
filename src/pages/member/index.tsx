@@ -20,6 +20,9 @@ const LAST_PAY_ORDER_KEY = 'ldw_last_pay_order';
 /** v2.2.0：开发者联系电话（售后说明区展示，点击复制） */
 const DEV_CONTACT_PHONE = '17612733117';
 
+/** v2.6.0：自助退款窗口期 7 天（支付成功起算，超期须联系客服人工处理；服务端同口径拦截） */
+const REFUND_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** v2.2.0：售后卡订单条目（listOrders 返回；status 为服务端复核后的退款状态） */
 interface RefundOrderItem {
   orderId: string;
@@ -40,7 +43,10 @@ interface RefundOrderItem {
  * 档位以云端 members（支付回调 payCallback 写入）为唯一权威，本地仅作展示缓存；
  * v2.2.1 的测试模式（本地切换档位）已移除，恢复真实支付链路。
  * v2.5.1：requestPayment 报 `banned`（平台限制支付能力，已确认根因为小程序未发布正式版）时
- * 展示明确中文指引弹窗，替代裸 errMsg。 */
+ * 展示明确中文指引弹窗，替代裸 errMsg。
+ * v2.6.0：售后与退款重构——账单收入口下的二级视图（不再一级平铺）；按单选择发起退款；
+ * 退款原因必填并明示「填写原因 + 提交申请」流程；自助退款窗口期 7 天（超期须联系客服人工处理，
+ * 服务端同口径拦截 REFUND_WINDOW_EXPIRED）。 */
 const MemberPage: React.FC = () => {
   const memberTier = useWardrobeStore((s) => s.memberTier);
   const setMemberTier = useWardrobeStore((s) => s.setMemberTier);
@@ -258,11 +264,27 @@ const MemberPage: React.FC = () => {
   const [refundReason, setRefundReason] = useState('');
   const [refundErr, setRefundErr] = useState('');
   const [refundSubmitting, setRefundSubmitting] = useState(false);
+  /** v2.6.0：售后二级视图开关——'entry' 一级入口卡 / 'bills' 二级账单与退款申请页 */
+  const [refundView, setRefundView] = useState<'entry' | 'bills'>('entry');
+  /** v2.6.0：当前选中申请退款的订单（按单退款，替代原「仅最近一笔可退」） */
+  const [selectedOrderId, setSelectedOrderId] = useState('');
 
   const fmtDate = (ts?: number): string => {
     if (!ts) return '-';
     const d = new Date(ts);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+
+  /** v2.6.0：订单是否仍在 7 天自助退款窗口期内（paidAt 缺失视为不可自助退款） */
+  const withinRefundWindow = (o: RefundOrderItem): boolean => {
+    const paidAt = Number(o.paidAt) || 0;
+    return paidAt > 0 && Date.now() - paidAt < REFUND_WINDOW_MS;
+  };
+
+  /** v2.6.0：窗口期剩余天数（向上取整，至少 1 天） */
+  const daysLeftOfWindow = (o: RefundOrderItem): number => {
+    const paidAt = Number(o.paidAt) || 0;
+    return Math.max(1, Math.ceil((paidAt + REFUND_WINDOW_MS - Date.now()) / (24 * 60 * 60 * 1000)));
   };
 
   /** 加载本人订单（服务端 listOrders 会顺带向平台复核「退款中」订单的最新状态并回写） */
@@ -281,34 +303,56 @@ const MemberPage: React.FC = () => {
     setRefundLoading(false);
   };
 
-  // 会员用户进页加载订单与退款状态（进度实时展示在售后卡）
+  // 会员用户进页加载订单与退款状态（一级入口卡汇总用）
   useEffect(() => {
     if (memberTier !== 'free') void loadRefundOrders();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [memberTier]);
 
-  /** 可退款订单：最近一笔已支付/退款失败的订单（更早订单请电话联系开发者处理） */
-  const refundableOrder = refundOrders.find((o) => o.status === 'paid' || o.status === 'refund_failed');
+  /** v2.6.0：当前选中申请退款的订单（须已支付/退款失败且在 7 天窗口期内） */
+  const selectedOrder = refundOrders.find((o) => o.orderId === selectedOrderId) || null;
+  /** 一级入口汇总：仍在窗口期内、可自助退款的账单数 */
+  const refundableCount = refundOrders.filter(
+    (o) => (o.status === 'paid' || o.status === 'refund_failed') && withinRefundWindow(o)
+  ).length;
+
+  /** 选中某笔账单发起退款（重置原因输入，避免串单残留） */
+  const selectRefundOrder = (o: RefundOrderItem) => {
+    setSelectedOrderId(o.orderId);
+    setRefundReason('');
+    setRefundErr('');
+  };
 
   const copyPhone = () => {
     Taro.setClipboardData({ data: DEV_CONTACT_PHONE }).catch(() => undefined);
   };
 
-  /** 提交退款申请：原因必填校验 → 确认弹窗 → 云端发起退款（受理后档位还原、金额原路退回） */
+  /** 提交退款申请：窗口期校验 → 原因必填校验 → 确认弹窗 → 云端发起退款（受理后档位还原、金额原路退回） */
   const handleRefundSubmit = async () => {
+    if (!selectedOrder) return;
+    // v2.6.0：窗口期前端拦截（服务端同口径兜底）
+    if (!withinRefundWindow(selectedOrder)) {
+      Taro.showModal({
+        title: '已超自助退款期',
+        content: `该订单已超过支付后 7 天自助退款窗口期，无法在此直接退款，请电话联系客服 ${DEV_CONTACT_PHONE} 人工处理。`,
+        showCancel: false,
+        confirmText: '知道了'
+      });
+      return;
+    }
     const reason = refundReason.trim();
     if (!reason) {
       // 必填校验：为空时无法提交
       setRefundErr('请填写退款原因（必填）');
       return;
     }
-    if (!refundableOrder || refundSubmitting) return;
+    if (refundSubmitting) return;
     setRefundErr('');
     const confirm = await Taro.showModal({
       title: '确认申请退款',
       content:
-        `将对「${TIERS[refundableOrder.tier].label}${refundableOrder.upgrade ? '（升级）' : ''}」订单发起全额退款（${fenToYuan(refundableOrder.totalFee)}）。` +
-        `退款成功后会员等级将还原至购买前的状态，退款金额原路退回（预计 1–3 个工作日到账）。确认继续？`,
+        `将对「${TIERS[selectedOrder.tier].label}${selectedOrder.upgrade ? '（升级）' : ''}」订单发起全额退款（${fenToYuan(selectedOrder.totalFee)}）。` +
+        `退款申请受理后会员等级将还原至购买前的状态，退款金额原路退回（预计 1–3 个工作日到账）。确认继续？`,
       confirmText: '申请退款',
       cancelText: '再想想'
     });
@@ -317,29 +361,32 @@ const MemberPage: React.FC = () => {
     Taro.showLoading({ title: '正在提交退款申请…', mask: true });
     try {
       const result = await callMember('refundOrder', {
-        orderId: refundableOrder.orderId,
+        orderId: selectedOrder.orderId,
         reason
       });
       Taro.hideLoading();
       if (result && result.code === 'OK') {
         if (result.restoredTier) setMemberTier(result.restoredTier as MemberTier);
         setRefundReason('');
+        setSelectedOrderId('');
         Taro.showModal({
           title: result.refundState === 'refunded' ? '退款完成' : '退款申请已提交',
           content:
-            `退款金额 ${fenToYuan(Number(result.refundFee) || refundableOrder.totalFee)} 将原路退回（预计 1–3 个工作日到账）。` +
+            `退款金额 ${fenToYuan(Number(result.refundFee) || selectedOrder.totalFee)} 将原路退回（预计 1–3 个工作日到账）。` +
             (result.restoredTier
               ? `会员等级已还原至「${TIERS[result.restoredTier as MemberTier].label}」。`
               : '') +
-            '可在下方售后卡跟踪退款进度。',
+            '可在账单列表跟踪退款进度。',
           showCancel: false,
           confirmText: '知道了'
         });
         void loadRefundOrders();
       } else {
+        const expired = result && result.code === 'REFUND_WINDOW_EXPIRED';
         Taro.showModal({
-          title: '退款申请未成功',
-          content: `${(result && result.message) || '处理失败，请稍后重试'}。如持续失败请联系开发者：${DEV_CONTACT_PHONE}`,
+          title: expired ? '已超自助退款期' : '退款申请未成功',
+          content:
+            `${(result && result.message) || '处理失败，请稍后重试'}${expired ? '' : `。如持续失败请联系开发者：${DEV_CONTACT_PHONE}`}`,
           showCancel: false,
           confirmText: '知道了'
         });
@@ -466,71 +513,137 @@ const MemberPage: React.FC = () => {
         ))}
       </View>
 
-      {/* 售后与退款：订单列表 + 退款申请（原因必填，受理后档位自动还原） */}
+      {/* 售后与退款（v2.6.0）：一级入口卡 → 二级账单页（按单退款，7 天窗口期，原因必填） */}
       <View className={styles.refundCard}>
-        <View className={styles.refundHead}>
-          <Text className={styles.refundTitle}>售后与退款</Text>
-          <Text className={styles.refundPhone} onClick={copyPhone}>
-            开发者电话 {DEV_CONTACT_PHONE}（点击复制）
-          </Text>
-        </View>
-        <Text className={styles.refundTip}>
-          支付问题或退款请先电话联系开发者确认；退款成功后会员等级自动还原至购买前状态，退款金额原路退回（预计 1–3 个工作日到账）。
-        </Text>
-        {CLOUD_READY && FEATURES.paymentEnabled && memberTier !== 'free' && (
-          <View className={styles.refundBody}>
-            {refundLoading ? (
-              <Text className={styles.refundLoading}>订单加载中…</Text>
-            ) : refundOrders.length === 0 ? (
-              <Text className={styles.refundLoading}>暂无订单记录</Text>
-            ) : (
-              refundOrders.map((o) => (
-                <View key={o.orderId} className={styles.refundRow}>
-                  <Text className={styles.refundRowMain}>
-                    {TIERS[o.tier].label}
-                    {o.upgrade ? '（升级）' : ''} · {fenToYuan(o.totalFee)} · {fmtDate(o.paidAt)}
-                  </Text>
-                  <Text
-                    className={[
-                      styles.refundTag,
-                      o.status === 'refund_failed' ? styles.refundTagErr : '',
-                      o.status === 'refunded' || o.status === 'refunding' ? styles.refundTagOk : ''
-                    ].join(' ')}
-                  >
-                    {REFUND_STATUS_TEXT[o.status]}
-                  </Text>
-                </View>
-              ))
-            )}
-            {refundableOrder && (
-              <View className={styles.refundForm}>
-                <Text className={styles.refundLabel}>
-                  退款订单：{TIERS[refundableOrder.tier].label}
-                  {refundableOrder.upgrade ? '（升级）' : ''} · {fenToYuan(refundableOrder.totalFee)}
-                  （更早订单请电话联系开发者）
+        {refundView === 'entry' ? (
+          <View className={styles.refundPane}>
+            <View className={styles.refundHead}>
+              <Text className={styles.refundTitle}>售后与退款</Text>
+              <Text className={styles.refundPhone} onClick={copyPhone}>
+                开发者电话 {DEV_CONTACT_PHONE}（点击复制）
+              </Text>
+            </View>
+            <Text className={styles.refundTip}>
+              支付问题或退款请先电话联系开发者确认；退款须在支付成功后 7 天内自助申请，超过 7 天请联系客服人工处理；退款成功后会员等级自动还原至购买前状态，退款金额原路退回（预计 1–3 个工作日到账）。
+            </Text>
+            {CLOUD_READY && FEATURES.paymentEnabled && memberTier !== 'free' && (
+              <View
+                className={styles.refundEnterBtn}
+                onClick={() => {
+                  setRefundView('bills');
+                  void loadRefundOrders();
+                }}
+              >
+                <Text className={styles.refundEnterBtnText}>
+                  {refundableCount > 0
+                    ? `查看账单与申请退款（${refundableCount} 笔可自助退款）`
+                    : '查看账单与申请退款'}
                 </Text>
-                <Textarea
-                  className={styles.refundTextarea}
-                  value={refundReason}
-                  maxlength={200}
-                  placeholder='请填写退款原因（必填），如：误操作购买、与预期不符…'
-                  onInput={(e) => {
-                    setRefundReason(e.detail.value);
-                    if (refundErr) setRefundErr('');
-                  }}
-                />
-                {!!refundErr && <Text className={styles.refundErr}>{refundErr}</Text>}
-                <View
-                  className={[
-                    styles.refundSubmit,
-                    !refundReason.trim() || refundSubmitting ? styles.refundSubmitDisabled : ''
-                  ].join(' ')}
-                  onClick={refundSubmitting ? undefined : handleRefundSubmit}
-                >
-                  <Text className={styles.refundSubmitText}>提交退款申请</Text>
-                </View>
+                <Text className={styles.refundEnterArrow}>›</Text>
               </View>
             )}
+          </View>
+        ) : (
+          <View className={styles.refundPane}>
+            <View className={styles.refundHead}>
+              <View
+                className={styles.refundBackBtn}
+                onClick={() => {
+                  setRefundView('entry');
+                  setSelectedOrderId('');
+                  setRefundErr('');
+                }}
+              >
+                <Text className={styles.refundBackText}>‹ 返回</Text>
+              </View>
+              <Text className={styles.refundTitle}>账单与退款申请</Text>
+              <Text className={styles.refundPhone} onClick={copyPhone}>
+                联系客服
+              </Text>
+            </View>
+            <Text className={styles.refundTip}>
+              自助退款窗口期为支付成功后 7 天内；申请退款须填写退款原因并提交申请，受理后金额原路退回（预计 1–3 个工作日到账），会员等级自动还原。超过 7 天的账单无法在此自助退款，请电话联系客服 {DEV_CONTACT_PHONE} 人工处理。
+            </Text>
+            <View className={styles.refundBody}>
+              {refundLoading ? (
+                <Text className={styles.refundLoading}>账单加载中…</Text>
+              ) : refundOrders.length === 0 ? (
+                <Text className={styles.refundLoading}>暂无账单记录</Text>
+              ) : (
+                refundOrders.map((o) => {
+                  const refundable = o.status === 'paid' || o.status === 'refund_failed';
+                  const inWindow = refundable && withinRefundWindow(o);
+                  const selected = selectedOrder?.orderId === o.orderId;
+                  return (
+                    <View key={o.orderId} className={styles.refundItem}>
+                      <View className={styles.refundRow}>
+                        <Text className={styles.refundRowMain}>
+                          {TIERS[o.tier].label}
+                          {o.upgrade ? '（升级）' : ''} · {fenToYuan(o.totalFee)} · {fmtDate(o.paidAt)}
+                        </Text>
+                        <Text
+                          className={[
+                            styles.refundTag,
+                            o.status === 'refund_failed' ? styles.refundTagErr : '',
+                            o.status === 'refunded' || o.status === 'refunding' ? styles.refundTagOk : ''
+                          ].join(' ')}
+                        >
+                          {REFUND_STATUS_TEXT[o.status]}
+                        </Text>
+                      </View>
+                      {refundable &&
+                        (inWindow ? (
+                          selected ? (
+                            <Text className={styles.refundSelectedTip}>
+                              已选中本单（窗口期剩余 {daysLeftOfWindow(o)} 天），请在下方填写退款原因并提交申请
+                            </Text>
+                          ) : (
+                            <View className={styles.refundRowAction} onClick={() => selectRefundOrder(o)}>
+                              <Text className={styles.refundRowActionText}>申请退款</Text>
+                            </View>
+                          )
+                        ) : (
+                          <Text className={styles.refundExpiredTip}>
+                            已超 7 天自助退款期，请联系客服 {DEV_CONTACT_PHONE} 人工处理
+                          </Text>
+                        ))}
+                    </View>
+                  );
+                })
+              )}
+              {selectedOrder && (
+                <View className={styles.refundForm}>
+                  <Text className={styles.refundLabel}>
+                    退款订单：{TIERS[selectedOrder.tier].label}
+                    {selectedOrder.upgrade ? '（升级）' : ''} · {fenToYuan(selectedOrder.totalFee)} ·{' '}
+                    {fmtDate(selectedOrder.paidAt)}（窗口期剩余 {daysLeftOfWindow(selectedOrder)} 天）
+                  </Text>
+                  <Text className={styles.refundReasonTip}>
+                    提示：申请退款须填写退款原因并提交申请，受理后自动原路退回。
+                  </Text>
+                  <Textarea
+                    className={styles.refundTextarea}
+                    value={refundReason}
+                    maxlength={200}
+                    placeholder='请填写退款原因（必填），如：误操作购买、与预期不符…'
+                    onInput={(e) => {
+                      setRefundReason(e.detail.value);
+                      if (refundErr) setRefundErr('');
+                    }}
+                  />
+                  {!!refundErr && <Text className={styles.refundErr}>{refundErr}</Text>}
+                  <View
+                    className={[
+                      styles.refundSubmit,
+                      !refundReason.trim() || refundSubmitting ? styles.refundSubmitDisabled : ''
+                    ].join(' ')}
+                    onClick={refundSubmitting ? undefined : handleRefundSubmit}
+                  >
+                    <Text className={styles.refundSubmitText}>提交退款申请</Text>
+                  </View>
+                </View>
+              )}
+            </View>
           </View>
         )}
       </View>
