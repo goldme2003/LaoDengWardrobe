@@ -22,6 +22,9 @@ const DEV_CONTACT_PHONE = '17612733117';
 
 /** v2.6.0：自助退款窗口期 7 天（支付成功起算，超期须联系客服人工处理；服务端同口径拦截） */
 const REFUND_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** v2.6.2：账单口径 = 已支付及售后中的订单（排除未支付/已关闭订单，paidAt 为空无退款意义） */
+const BILL_STATUSES: RefundOrderItem['status'][] = ['paid', 'refunding', 'refunded', 'refund_failed'];
 /** v2.6.1 修复记录：售后一级/二级两分支根节点为同类型无 key 的 View 时，React 原地 diff
  * 触发 Taro 模板引擎 `Cannot read properties of undefined (reading '_num')` 崩溃——
  * commit 中断后该页后续所有 setState 失效，二级页永久卡在「账单加载中」。
@@ -301,7 +304,8 @@ const MemberPage: React.FC = () => {
       const result = await callMember('listOrders');
       const orders = (result && (result.orders as RefundOrderItem[])) || [];
       if (result && result.code === 'OK') {
-        setRefundOrders(orders);
+        // v2.6.2：同口径过滤（兜底旧版云函数仍返回未支付订单的情况）
+        setRefundOrders(orders.filter((o) => BILL_STATUSES.includes(o.status)));
       }
     } catch (e) {
       console.warn('[member] 售后订单加载失败:', e);

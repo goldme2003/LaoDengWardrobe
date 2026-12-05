@@ -486,11 +486,15 @@ exports.main = async (event = {}) => {
   // ---------- 订单列表（售后卡展示 + 退款状态复核） ----------
   if (action === 'listOrders') {
     try {
+      // v2.6.2：仅返回「已支付」账单（paid/refunding/refunded/refund_failed）——未支付/已关闭
+      // 订单（paidAt 为空）不是账单，此前被一并展示为「VIP · ¥0.10 · -」，且可能把真正的
+      // 已支付账单挤出 limit(10) 列表；按状态过滤并按支付时间倒序、限额放宽到 20 笔
+      const _ = db.command;
       const res = await db
         .collection('orders')
-        .where({ openid: OPENID })
-        .orderBy('createdAt', 'desc')
-        .limit(10)
+        .where({ openid: OPENID, status: _.in(['paid', 'refunding', 'refunded', 'refund_failed']) })
+        .orderBy('paidAt', 'desc')
+        .limit(20)
         .get();
       const out = [];
       for (const o of res.data || []) {
