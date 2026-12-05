@@ -22,6 +22,10 @@ const DEV_CONTACT_PHONE = '17612733117';
 
 /** v2.6.0：自助退款窗口期 7 天（支付成功起算，超期须联系客服人工处理；服务端同口径拦截） */
 const REFUND_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+/** v2.6.1 修复记录：售后一级/二级两分支根节点为同类型无 key 的 View 时，React 原地 diff
+ * 触发 Taro 模板引擎 `Cannot read properties of undefined (reading '_num')` 崩溃——
+ * commit 中断后该页后续所有 setState 失效，二级页永久卡在「账单加载中」。
+ * 两分支根节点加 key 强制整树卸载重挂（见 JSX 内注释）。 */
 
 /** v2.2.0：售后卡订单条目（listOrders 返回；status 为服务端复核后的退款状态） */
 interface RefundOrderItem {
@@ -46,7 +50,9 @@ interface RefundOrderItem {
  * 展示明确中文指引弹窗，替代裸 errMsg。
  * v2.6.0：售后与退款重构——账单收入口下的二级视图（不再一级平铺）；按单选择发起退款；
  * 退款原因必填并明示「填写原因 + 提交申请」流程；自助退款窗口期 7 天（超期须联系客服人工处理，
- * 服务端同口径拦截 REFUND_WINDOW_EXPIRED）。 */
+ * 服务端同口径拦截 REFUND_WINDOW_EXPIRED）。
+ * v2.6.1：修复二级账单页永久卡「账单加载中」——同类型无 key 根节点原地 diff 触发 Taro 模板
+ * 崩溃（reading '_num'），分支根节点加 key 强制卸载重挂。 */
 const MemberPage: React.FC = () => {
   const memberTier = useWardrobeStore((s) => s.memberTier);
   const setMemberTier = useWardrobeStore((s) => s.setMemberTier);
@@ -513,10 +519,13 @@ const MemberPage: React.FC = () => {
         ))}
       </View>
 
-      {/* 售后与退款（v2.6.0）：一级入口卡 → 二级账单页（按单退款，7 天窗口期，原因必填） */}
+      {/* 售后与退款（v2.6.0）：一级入口卡 → 二级账单页（按单退款，7 天窗口期，原因必填）。
+          v2.6.0 修复：两分支根节点为同类型无 key 的 View 时，React 原地 diff 触发 Taro 模板引擎
+          「Cannot read properties of undefined (reading '_num')」崩溃（commit 中断后所有后续
+          setState 失效，页面永久卡在加载中）——加 key 强制整树卸载重挂，规避原地修补。 */}
       <View className={styles.refundCard}>
         {refundView === 'entry' ? (
-          <View className={styles.refundPane}>
+          <View key="refundPaneEntry" className={styles.refundPane}>
             <View className={styles.refundHead}>
               <Text className={styles.refundTitle}>售后与退款</Text>
               <Text className={styles.refundPhone} onClick={copyPhone}>
@@ -544,7 +553,7 @@ const MemberPage: React.FC = () => {
             )}
           </View>
         ) : (
-          <View className={styles.refundPane}>
+          <View key="refundPaneBills" className={styles.refundPane}>
             <View className={styles.refundHead}>
               <View
                 className={styles.refundBackBtn}
