@@ -57,7 +57,10 @@ interface RefundOrderItem {
  * v2.6.1：修复二级账单页永久卡「账单加载中」——同类型无 key 根节点原地 diff 触发 Taro 模板
  * 崩溃（reading '_num'），分支根节点加 key 强制卸载重挂。
  * v2.6.3：售后入口对 free 档开放（退款还原后仍可查账单）；页面显示自动静默刷新 + 「退款处理中」
- * 订单存在时每 10 秒轮询，退款状态自动更新为最新（不再停留旧状态）。 */
+ * 订单存在时每 10 秒轮询，退款状态自动更新为最新（不再停留旧状态）。
+ * v2.6.4：退款操作弱化+两级确认——「申请退款」改为与状态角标同级的小按钮；点击先弹
+ * 「是否需要退款？」对话框，确认后才展开原因表单；表单可「取消退款申请」（订单仍生效），
+ * 提交时保留二次确认弹窗。 */
 const MemberPage: React.FC = () => {
   const memberTier = useWardrobeStore((s) => s.memberTier);
   const setMemberTier = useWardrobeStore((s) => s.setMemberTier);
@@ -348,6 +351,37 @@ const MemberPage: React.FC = () => {
     setRefundErr('');
   };
 
+  /** v2.6.4：退款申请一级确认——点击行内「申请退款」先弹对话框「是否需要退款？」，
+   * 确认后才展开原因表单；取消（暂不退款）则终止流程，订单仍正常生效 */
+  const handleAskRefund = async (o: RefundOrderItem) => {
+    if (!withinRefundWindow(o)) {
+      Taro.showModal({
+        title: '已超自助退款期',
+        content: `该订单已超过支付后 7 天自助退款窗口期，无法在此直接退款，请电话联系客服 ${DEV_CONTACT_PHONE} 人工处理。`,
+        showCancel: false,
+        confirmText: '知道了'
+      });
+      return;
+    }
+    const confirm = await Taro.showModal({
+      title: '是否需要退款？',
+      content:
+        `将对「${TIERS[o.tier].label}${o.upgrade ? '（升级）' : ''}」订单（${fenToYuan(o.totalFee)}）申请退款。\n\n` +
+        `退款须填写退款原因并提交申请，受理后会员等级自动还原至购买前状态、金额原路退回（预计 1–3 个工作日到账）；未提交前订单仍正常生效。`,
+      confirmText: '申请退款',
+      cancelText: '暂不退款'
+    });
+    if (!confirm.confirm) return;
+    selectRefundOrder(o);
+  };
+
+  /** v2.6.4：取消退款申请——清除表单与选中态，订单仍正常生效 */
+  const cancelRefundForm = () => {
+    setSelectedOrderId('');
+    setRefundReason('');
+    setRefundErr('');
+  };
+
   const copyPhone = () => {
     Taro.setClipboardData({ data: DEV_CONTACT_PHONE }).catch(() => undefined);
   };
@@ -627,7 +661,11 @@ const MemberPage: React.FC = () => {
                               已选中本单（窗口期剩余 {daysLeftOfWindow(o)} 天），请在下方填写退款原因并提交申请
                             </Text>
                           ) : (
-                            <View className={styles.refundRowAction} onClick={() => selectRefundOrder(o)}>
+                            // v2.6.4：小号弱化按钮（与状态角标同级视觉），点击先弹「是否需要退款？」确认
+                            <View
+                              className={styles.refundRowAction}
+                              onClick={() => handleAskRefund(o)}
+                            >
                               <Text className={styles.refundRowActionText}>申请退款</Text>
                             </View>
                           )
@@ -670,6 +708,12 @@ const MemberPage: React.FC = () => {
                   >
                     <Text className={styles.refundSubmitText}>提交退款申请</Text>
                   </View>
+                  {/* v2.6.4：可中途取消退款申请——取消后订单仍正常生效 */}
+                  {!refundSubmitting && (
+                    <View className={styles.refundFormCancel} onClick={cancelRefundForm}>
+                      <Text className={styles.refundFormCancelText}>取消退款申请（订单仍生效）</Text>
+                    </View>
+                  )}
                 </View>
               )}
             </View>

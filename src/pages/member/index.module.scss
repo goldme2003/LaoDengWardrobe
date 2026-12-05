@@ -419,17 +419,32 @@
   }
 }
 
+/* v2.6.4：申请退款弱化为小号角标级按钮（与「生效中」状态角标同级视觉，避免「易退款」错觉） */
 .refundRowAction {
   align-self: flex-start;
   margin-top: 12rpx;
-  padding: 10rpx 28rpx;
+  padding: 4rpx 20rpx;
   border-radius: $radius-round;
-  background: #b07d50;
+  background: rgba(176, 125, 80, 0.12);
+  border: 1px solid rgba(176, 125, 80, 0.3);
 }
 
 .refundRowActionText {
-  font-size: $font-size-xs;
-  color: #ffffff;
+  font-size: 20rpx;
+  color: #b07d50;
+}
+
+.refundFormCancel {
+  align-self: flex-start;
+  margin-top: 14rpx;
+  padding: 4rpx 18rpx;
+  border-radius: $radius-round;
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.refundFormCancelText {
+  font-size: 20rpx;
+  color: $color-text-tertiary;
 }
 
 .refundSelectedTip {
