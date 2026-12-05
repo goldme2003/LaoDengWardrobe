@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, Textarea } from '@tarojs/components';
-import Taro from '@tarojs/taro';
+import Taro, { useDidShow } from '@tarojs/taro';
 import { useWardrobeStore } from '@/store/useWardrobeStore';
 import {
   TIERS,
@@ -55,7 +55,9 @@ interface RefundOrderItem {
  * 退款原因必填并明示「填写原因 + 提交申请」流程；自助退款窗口期 7 天（超期须联系客服人工处理，
  * 服务端同口径拦截 REFUND_WINDOW_EXPIRED）。
  * v2.6.1：修复二级账单页永久卡「账单加载中」——同类型无 key 根节点原地 diff 触发 Taro 模板
- * 崩溃（reading '_num'），分支根节点加 key 强制卸载重挂。 */
+ * 崩溃（reading '_num'），分支根节点加 key 强制卸载重挂。
+ * v2.6.3：售后入口对 free 档开放（退款还原后仍可查账单）；页面显示自动静默刷新 + 「退款处理中」
+ * 订单存在时每 10 秒轮询，退款状态自动更新为最新（不再停留旧状态）。 */
 const MemberPage: React.FC = () => {
   const memberTier = useWardrobeStore((s) => s.memberTier);
   const setMemberTier = useWardrobeStore((s) => s.setMemberTier);
@@ -296,10 +298,12 @@ const MemberPage: React.FC = () => {
     return Math.max(1, Math.ceil((paidAt + REFUND_WINDOW_MS - Date.now()) / (24 * 60 * 60 * 1000)));
   };
 
-  /** 加载本人订单（服务端 listOrders 会顺带向平台复核「退款中」订单的最新状态并回写） */
-  const loadRefundOrders = async () => {
+  /** 加载本人订单（服务端 listOrders 会顺带向平台复核「退款中」订单的最新状态并回写）
+   * v2.6.3：silent 静默刷新（不闪「账单加载中」，供自动轮询/页面回显使用）；
+   * 门槛放开到 free 档——退款还原成普通用户后仍可查看账单与退款进度 */
+  const loadRefundOrders = async (silent = false) => {
     if (!CLOUD_READY || !FEATURES.paymentEnabled) return;
-    setRefundLoading(true);
+    if (!silent) setRefundLoading(true);
     try {
       const result = await callMember('listOrders');
       const orders = (result && (result.orders as RefundOrderItem[])) || [];
@@ -310,14 +314,25 @@ const MemberPage: React.FC = () => {
     } catch (e) {
       console.warn('[member] 售后订单加载失败:', e);
     }
-    setRefundLoading(false);
+    if (!silent) setRefundLoading(false);
   };
 
-  // 会员用户进页加载订单与退款状态（一级入口卡汇总用）
+  // v2.6.3：每次页面显示时静默刷新订单与退款状态（含退款还原成 free 档的用户）
+  useDidShow(() => {
+    void loadRefundOrders(true);
+  });
+
+  // v2.6.3：账单视图存在「退款处理中」订单时每 10 秒自动刷新——服务端每次 listOrders 都会向
+  // 微信平台复核退款进度并回写，轮询期间状态变更为已退款/退款失败后自动停止（不闪 loading）
+  const hasRefundingOrder = refundOrders.some((o) => o.status === 'refunding');
   useEffect(() => {
-    if (memberTier !== 'free') void loadRefundOrders();
+    if (refundView !== 'bills' || !hasRefundingOrder) return;
+    const timer = setInterval(() => {
+      void loadRefundOrders(true);
+    }, 10000);
+    return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [memberTier]);
+  }, [refundView, hasRefundingOrder]);
 
   /** v2.6.0：当前选中申请退款的订单（须已支付/退款失败且在 7 天窗口期内） */
   const selectedOrder = refundOrders.find((o) => o.orderId === selectedOrderId) || null;
@@ -390,7 +405,7 @@ const MemberPage: React.FC = () => {
           showCancel: false,
           confirmText: '知道了'
         });
-        void loadRefundOrders();
+        void loadRefundOrders(true);
       } else {
         const expired = result && result.code === 'REFUND_WINDOW_EXPIRED';
         Taro.showModal({
@@ -539,7 +554,8 @@ const MemberPage: React.FC = () => {
             <Text className={styles.refundTip}>
               支付问题或退款请先电话联系开发者确认；退款须在支付成功后 7 天内自助申请，超过 7 天请联系客服人工处理；退款成功后会员等级自动还原至购买前状态，退款金额原路退回（预计 1–3 个工作日到账）。
             </Text>
-            {CLOUD_READY && FEATURES.paymentEnabled && memberTier !== 'free' && (
+            {/* v2.6.3：入口对所有用户开放（退款还原成 free 档后仍可查看账单与退款进度） */}
+            {CLOUD_READY && FEATURES.paymentEnabled && (
               <View
                 className={styles.refundEnterBtn}
                 onClick={() => {
