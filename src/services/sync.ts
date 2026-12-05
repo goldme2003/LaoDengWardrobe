@@ -73,6 +73,11 @@ export interface SnapshotData {
   deletedMarks?: Record<string, number>;
   /** v2.4.0：明日穿搭勾选（key = 衣橱id，value = 衣物id 数组）随快照上云，合并按衣橱取并集 */
   tomorrowOutfits?: Record<string, string[]>;
+  /**
+   * v2.6.7：明日穿搭「取消勾选」墓碑（key = 衣橱id → 衣物id → 取消时间戳）——
+   * 合并时勾选并集后据墓碑剔除已取消项，防止「本机取消勾选被云端旧数据复活」；重新勾选清除墓碑
+   */
+  tomorrowRemovedMarks?: Record<string, Record<string, number>>;
 }
 
 interface SyncState {
@@ -218,6 +223,11 @@ const normalizeSnapshot = (raw: Partial<SnapshotData> | null | undefined): Snaps
     tomorrowOutfits:
       raw.tomorrowOutfits && typeof raw.tomorrowOutfits === 'object'
         ? (raw.tomorrowOutfits as Record<string, string[]>)
+        : {},
+    // v2.6.7：旧快照无取消勾选墓碑字段
+    tomorrowRemovedMarks:
+      raw.tomorrowRemovedMarks && typeof raw.tomorrowRemovedMarks === 'object'
+        ? (raw.tomorrowRemovedMarks as Record<string, Record<string, number>>)
         : {}
   };
 };
@@ -288,7 +298,14 @@ export const buildSnapshotData = (s: LdwData, wardrobeIds?: string[]): SnapshotD
       Object.entries(s.deletedMarks || {}).filter(([, ts]) => ts >= Date.now() - 30 * 24 * 3600 * 1000)
     ),
     // v2.4.0：明日穿搭勾选随快照上云（全局勾选记录，不按衣橱裁剪）
-    tomorrowOutfits: s.tomorrowOutfits || {}
+    tomorrowOutfits: s.tomorrowOutfits || {},
+    // v2.6.7：取消勾选墓碑随快照上行（30 天过期口径与 deletedMarks 一致）
+    tomorrowRemovedMarks: Object.fromEntries(
+      Object.entries(s.tomorrowRemovedMarks || {}).map(([wid, m]) => [
+        wid,
+        Object.fromEntries(Object.entries(m || {}).filter(([, ts]) => ts >= Date.now() - 30 * 24 * 3600 * 1000))
+      ])
+    )
   };
 };
 
@@ -472,6 +489,8 @@ export const mergeSnapshot = (
   });
 
   // v2.4.0：明日穿搭勾选按衣橱取并集（勾选记录双向同步；被丢弃衣橱的勾选迁移到保留衣橱）
+  // v2.6.7：合并后按「取消勾选墓碑」（本地∪云端，max 时间戳）剔除已取消项——
+  // 修复「本机取消勾选后，pull 合并按并集把云端旧勾选加回来」（删除被复活）
   const mergedTomorrow: Record<string, string[]> = {};
   const unionIds = (a: string[] | undefined, b: string[] | undefined): string[] => {
     const seen = new Set(a || []);
@@ -489,6 +508,39 @@ export const mergeSnapshot = (
     if (mergedTomorrow[dropped]) {
       mergedTomorrow[keep] = unionIds(mergedTomorrow[keep], mergedTomorrow[dropped]);
       delete mergedTomorrow[dropped];
+    }
+  });
+  // v2.6.7：取消勾选墓碑并集（wid → itemId → max 时间戳），随后剔除对应勾选
+  const mergedRemovedMarks: Record<string, Record<string, number>> = {};
+  const unionMarks = (
+    a: Record<string, Record<string, number>> | undefined,
+    b: Record<string, Record<string, number>> | undefined
+  ) => {
+    Object.keys({ ...(a || {}), ...(b || {}) }).forEach((wid) => {
+      const ma = (a || {})[wid] || {};
+      const mb = (b || {})[wid] || {};
+      const m: Record<string, number> = { ...ma };
+      Object.keys(mb).forEach((itemId) => {
+        m[itemId] = Math.max(m[itemId] || 0, mb[itemId]);
+      });
+      if (Object.keys(m).length > 0) mergedRemovedMarks[wid] = m;
+    });
+  };
+  unionMarks(local.tomorrowRemovedMarks, remote.tomorrowRemovedMarks);
+  Object.keys(mergedRemovedMarks).forEach((wid) => {
+    if (mergedTomorrow[wid]) {
+      mergedTomorrow[wid] = mergedTomorrow[wid].filter((itemId) => !mergedRemovedMarks[wid][itemId]);
+    }
+  });
+  // v2.6.7：衣橱迁移时墓碑一并迁移到保留衣橱
+  adoptMap.forEach((keep, dropped) => {
+    if (mergedRemovedMarks[dropped]) {
+      const mk = mergedRemovedMarks[keep] || {};
+      Object.entries(mergedRemovedMarks[dropped]).forEach(([itemId, ts]) => {
+        mk[itemId] = Math.max(mk[itemId] || 0, ts);
+      });
+      mergedRemovedMarks[keep] = mk;
+      delete mergedRemovedMarks[dropped];
     }
   });
 
@@ -522,7 +574,9 @@ export const mergeSnapshot = (
       // v2.2.7：墓碑并集随合并结果一同落地，下次上行同步到云端
       deletedMarks: mergedMarks,
       // v2.4.0：明日穿搭勾选并集随合并结果落地
+      // v2.6.7：取消勾选墓碑随合并结果落地（下次上行同步到云端，跨端防复活）
       tomorrowOutfits: mergedTomorrow,
+      tomorrowRemovedMarks: mergedRemovedMarks,
       ...patchSync
     },
     stats: {
@@ -709,6 +763,7 @@ const applyRemoteOverwrite = (remote: SnapshotData | null, remoteVersion: number
     bodyProfiles: { ...s.bodyProfiles, ...remote.bodyProfiles },
     counters,
     // v2.4.0：明日穿搭勾选全局并集，不随云端覆盖丢失本机勾选
+    // v2.6.7：并集后按「取消勾选墓碑」（本地∪云端）剔除已取消项，防止删除被云端旧数据复活
     tomorrowOutfits: (() => {
       const merged: Record<string, string[]> = {};
       const lt = s.tomorrowOutfits || {};
@@ -717,7 +772,30 @@ const applyRemoteOverwrite = (remote: SnapshotData | null, remoteVersion: number
         const seen = new Set(lt[wid] || []);
         merged[wid] = [...(lt[wid] || []), ...((rt[wid] || []).filter((v) => !seen.has(v)))];
       });
+      const marks: Record<string, Record<string, number>> = { ...(s.tomorrowRemovedMarks || {}) };
+      Object.entries(remote.tomorrowRemovedMarks || {}).forEach(([wid, m]) => {
+        const mm = { ...(marks[wid] || {}) };
+        Object.entries(m || {}).forEach(([itemId, ts]) => {
+          mm[itemId] = Math.max(mm[itemId] || 0, ts);
+        });
+        marks[wid] = mm;
+      });
+      Object.keys(marks).forEach((wid) => {
+        if (merged[wid]) merged[wid] = merged[wid].filter((itemId) => !marks[wid][itemId]);
+      });
       return merged;
+    })(),
+    // v2.6.7：取消勾选墓碑并集落地（下次上行同步到云端）
+    tomorrowRemovedMarks: (() => {
+      const marks: Record<string, Record<string, number>> = { ...(s.tomorrowRemovedMarks || {}) };
+      Object.entries(remote.tomorrowRemovedMarks || {}).forEach(([wid, m]) => {
+        const mm = { ...(marks[wid] || {}) };
+        Object.entries(m || {}).forEach(([itemId, ts]) => {
+          mm[itemId] = Math.max(mm[itemId] || 0, ts);
+        });
+        marks[wid] = mm;
+      });
+      return marks;
     })(),
     // v1.19.0：用量计数窗口一致取 max（单调递增），不随云端覆盖回退
     memberUsage: mergeMemberUsage(rolledUsage(s.memberUsage), remote.memberUsage),

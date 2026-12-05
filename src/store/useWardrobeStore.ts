@@ -84,6 +84,12 @@ export interface LdwData {
   /** v2.2.7：删除墓碑（实体 id → 删除时间戳），随云同步上行——
    * 修复「本机删除衣物/日记/备选后，云同步 pull 合并按并集把已删除数据又加回来」的问题 */
   deletedMarks: Record<string, number>;
+  /**
+   * v2.6.7：明日穿搭「取消勾选」墓碑（key = 衣橱id → 衣物id → 取消时间戳），随云同步上行——
+   * 修复「本机取消明日穿搭勾选后，云同步 pull/push 合并按并集把云端旧勾选加回来」的问题
+   * （勾选数组无删除表达，合并时据墓碑剔除已取消项；重新勾选同 id 时清除对应墓碑）
+   */
+  tomorrowRemovedMarks: Record<string, Record<string, number>>;
 }
 
 const initialData = (): LdwData => {
@@ -117,7 +123,8 @@ const initialData = (): LdwData => {
     syncMeta: { openid: '', dataVersion: 0, lastSyncedVersion: 0, dirty: false, lastSyncedAt: 0 },
     syncWardrobeIds: null,
     cloudSyncEnabled: false,
-    deletedMarks: {}
+    deletedMarks: {},
+    tomorrowRemovedMarks: {}
   };
 };
 
@@ -156,6 +163,8 @@ const loadData = (): LdwData => {
       stored.tryoutItems = stored.tryoutItems || [];
       stored.diaryEntries = stored.diaryEntries || [];
       stored.tomorrowOutfits = stored.tomorrowOutfits || {};
+      // v2.6.7：旧数据无明日穿搭取消勾选墓碑字段
+      stored.tomorrowRemovedMarks = stored.tomorrowRemovedMarks || {};
       stored.wardrobeFilterPreset = null;
       // v1.9.0（F-19）：旧数据无会员字段，默认普通版；用量按天/月窗口滚动重置
       stored.memberTier = stored.memberTier || 'free';
@@ -312,6 +321,8 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
       tryoutItems: s.tryoutItems,
       diaryEntries: s.diaryEntries,
       tomorrowOutfits: s.tomorrowOutfits,
+      // v2.6.7：取消勾选墓碑随本地持久化与云同步上行
+      tomorrowRemovedMarks: s.tomorrowRemovedMarks,
       memberTier: s.memberTier,
       memberUsage: s.memberUsage,
       dailyOutfits: s.dailyOutfits,
@@ -453,6 +464,9 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
       delete bodyProfiles[id];
       const tomorrowOutfits = { ...s.tomorrowOutfits };
       delete tomorrowOutfits[id];
+      // v2.6.7：同步清理被删衣橱的取消勾选墓碑
+      const tomorrowRemovedMarks = { ...(s.tomorrowRemovedMarks || {}) };
+      delete tomorrowRemovedMarks[id];
       const currentWardrobeId = s.currentWardrobeId === id ? wardrobes[0].id : s.currentWardrobeId;
       console.info('[Store] 删除衣橱, id =', id, '剩余衣橱 =', wardrobes.length);
       // v2.2.7：衣橱及其下全部实体写墓碑，避免云同步合并复活
@@ -464,6 +478,7 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
         counters,
         bodyProfiles,
         tomorrowOutfits,
+        tomorrowRemovedMarks,
         currentWardrobeId,
         deletedMarks: markDeleted([
           id,
@@ -566,8 +581,22 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
 
     deleteItem: (id) => {
       console.info('[Store] 删除衣物, id =', id);
+      // v2.6.7：被删衣物若仍在明日穿搭勾选中，打取消勾选墓碑（防止云同步并集把勾选复活）
+      const s = get();
+      const marks = { ...(s.tomorrowRemovedMarks || {}) };
+      let changed = false;
+      Object.keys(s.tomorrowOutfits).forEach((wid) => {
+        if ((s.tomorrowOutfits[wid] || []).includes(id)) {
+          marks[wid] = { ...(marks[wid] || {}), [id]: Date.now() };
+          changed = true;
+        }
+      });
       // v2.2.7：写删除墓碑，防止下次云同步 pull 合并把已删除衣物加回来（表现为「删除没有效果」）
-      commit({ items: get().items.filter((it) => it.id !== id), deletedMarks: markDeleted(id) });
+      commit({
+        items: s.items.filter((it) => it.id !== id),
+        deletedMarks: markDeleted(id),
+        ...(changed ? { tomorrowRemovedMarks: marks } : {})
+      });
     },
 
     addCustomOption: (dimension, value) => {
@@ -710,9 +739,20 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
       const s = get();
       const wid = s.currentWardrobeId;
       const list = s.tomorrowOutfits[wid] || [];
-      const next = list.includes(itemId) ? list.filter((v) => v !== itemId) : [...list, itemId];
+      const removing = list.includes(itemId);
+      const next = removing ? list.filter((v) => v !== itemId) : [...list, itemId];
+      // v2.6.7：取消勾选写墓碑（防止云同步并集把勾选复活）；重新勾选清除墓碑
+      const marks = { ...(s.tomorrowRemovedMarks || {}) };
+      const widMarks = { ...(marks[wid] || {}) };
+      if (removing) {
+        widMarks[itemId] = Date.now();
+        marks[wid] = widMarks;
+      } else if (widMarks[itemId]) {
+        delete widMarks[itemId];
+        marks[wid] = widMarks;
+      }
       // v2.4.0：明日穿搭勾选随云同步上云，变更打脏触发自动上行（原为仅本地）
-      commit({ tomorrowOutfits: { ...s.tomorrowOutfits, [wid]: next } });
+      commit({ tomorrowOutfits: { ...s.tomorrowOutfits, [wid]: next }, tomorrowRemovedMarks: marks });
     },
 
     adoptTomorrowItems: (itemIds) => {
@@ -728,8 +768,22 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
         return;
       }
       console.info('[Store] 一键采纳推荐到明日穿搭, 新增件数 =', next.length - list.length);
+      // v2.6.7：采纳即重新勾选，清除对应取消勾选墓碑
+      const marks = { ...(s.tomorrowRemovedMarks || {}) };
+      const widMarks = { ...(marks[wid] || {}) };
+      let changed = false;
+      itemIds.forEach((id) => {
+        if (widMarks[id]) {
+          delete widMarks[id];
+          changed = true;
+        }
+      });
+      if (changed) marks[wid] = widMarks;
       // v2.4.0：明日穿搭勾选随云同步上云，变更打脏触发自动上行（原为仅本地）
-      commit({ tomorrowOutfits: { ...s.tomorrowOutfits, [wid]: next } });
+      commit({
+        tomorrowOutfits: { ...s.tomorrowOutfits, [wid]: next },
+        ...(changed ? { tomorrowRemovedMarks: marks } : {})
+      });
     },
 
     setWardrobeFilterPreset: (preset) => {
