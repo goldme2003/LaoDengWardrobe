@@ -7,7 +7,7 @@
  *   queryOrder  → { code:'OK'|'NOT_PAID'|'BAD_PARAM'|'NOT_CONFIGURED', delivered?, tier?, message?, provider? }
  *   listOrders  → { code:'OK', orders:[...] }
  *   refundOrder → { code:'OK'|'REFUND_IN_PROGRESS'|'ALREADY_REFUNDED'|'REFUND_WINDOW_EXPIRED'|'REFUND_FAILED'|..., ... }
- *   （v2.6.0：refundOrder 增加 7 天自助退款窗口期——paidAt 起算超 7 天返回 REFUND_WINDOW_EXPIRED，须联系客服人工处理）
+ *   （v2.6.5：refundOrder 自助退款窗口期为支付成功后 24 小时——超期返回 REFUND_WINDOW_EXPIRED，须联系客服说明原因人工处理）
  * 模式说明（v2.5.0）：需求方商户号为「普通商户（直连）」，无下属特约商户——按需求方确认由最初的
  * 服务商模式（/v3/pay/partner/...）改为直连模式：
  *   1. JSAPI 下单：POST /v3/pay/transactions/jsapi（appid + mchid + payer.openid，无 sp/sub 字段）；
@@ -565,13 +565,14 @@ exports.main = async (event = {}) => {
     if (order.status !== 'paid' && order.status !== 'refund_failed') {
       return { code: 'BAD_PARAM', message: '订单不可退款' };
     }
-    // v2.6.0：自助退款窗口期 7 天（自支付成功起算，与前端展示口径一致）；超期须联系客服人工处理
-    const REFUND_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+    // v2.6.5：自助退款窗口期 24 小时（自支付成功起算，与前端展示口径一致）；超期无自助入口，
+    // 须联系客服说明原因后人工处理
+    const REFUND_WINDOW_MS = 24 * 60 * 60 * 1000;
     const paidAt = Number(order.paidAt) || 0;
     if (!paidAt || Date.now() - paidAt > REFUND_WINDOW_MS) {
       return {
         code: 'REFUND_WINDOW_EXPIRED',
-        message: '已超过支付后 7 天自助退款期，无法在此直接退款，请联系客服人工处理'
+        message: '已超过支付后 24 小时自助退款期，无法在此直接退款，请联系客服说明原因后由客服处理'
       };
     }
     // 查单：确认支付状态与实付金额（全额退款 refund = total）

@@ -20,8 +20,8 @@ const LAST_PAY_ORDER_KEY = 'ldw_last_pay_order';
 /** v2.2.0：开发者联系电话（售后说明区展示，点击复制） */
 const DEV_CONTACT_PHONE = '17612733117';
 
-/** v2.6.0：自助退款窗口期 7 天（支付成功起算，超期须联系客服人工处理；服务端同口径拦截） */
-const REFUND_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+/** v2.6.5：自助退款窗口期 24 小时（支付成功起算，超期无自助入口须联系客服人工处理；服务端同口径拦截） */
+const REFUND_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** v2.6.2：账单口径 = 已支付及售后中的订单（排除未支付/已关闭订单，paidAt 为空无退款意义） */
 const BILL_STATUSES: RefundOrderItem['status'][] = ['paid', 'refunding', 'refunded', 'refund_failed'];
@@ -52,8 +52,8 @@ interface RefundOrderItem {
  * v2.5.1：requestPayment 报 `banned`（平台限制支付能力，已确认根因为小程序未发布正式版）时
  * 展示明确中文指引弹窗，替代裸 errMsg。
  * v2.6.0：售后与退款重构——账单收入口下的二级视图（不再一级平铺）；按单选择发起退款；
- * 退款原因必填并明示「填写原因 + 提交申请」流程；自助退款窗口期 7 天（超期须联系客服人工处理，
- * 服务端同口径拦截 REFUND_WINDOW_EXPIRED）。
+ * 退款原因必填并明示「填写原因 + 提交申请」流程；自助退款窗口期 24 小时（超期无自助入口须联系
+ * 客服人工处理，服务端同口径拦截 REFUND_WINDOW_EXPIRED）。
  * v2.6.1：修复二级账单页永久卡「账单加载中」——同类型无 key 根节点原地 diff 触发 Taro 模板
  * 崩溃（reading '_num'），分支根节点加 key 强制卸载重挂。
  * v2.6.3：售后入口对 free 档开放（退款还原后仍可查账单）；页面显示自动静默刷新 + 「退款处理中」
@@ -289,16 +289,16 @@ const MemberPage: React.FC = () => {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   };
 
-  /** v2.6.0：订单是否仍在 7 天自助退款窗口期内（paidAt 缺失视为不可自助退款） */
+  /** v2.6.5：订单是否仍在 24 小时自助退款窗口期内（paidAt 缺失视为不可自助退款） */
   const withinRefundWindow = (o: RefundOrderItem): boolean => {
     const paidAt = Number(o.paidAt) || 0;
     return paidAt > 0 && Date.now() - paidAt < REFUND_WINDOW_MS;
   };
 
-  /** v2.6.0：窗口期剩余天数（向上取整，至少 1 天） */
+  /** v2.6.5：窗口期剩余小时数（向上取整，至少 1 小时；窗口期 24 小时口径） */
   const daysLeftOfWindow = (o: RefundOrderItem): number => {
     const paidAt = Number(o.paidAt) || 0;
-    return Math.max(1, Math.ceil((paidAt + REFUND_WINDOW_MS - Date.now()) / (24 * 60 * 60 * 1000)));
+    return Math.max(1, Math.ceil((paidAt + REFUND_WINDOW_MS - Date.now()) / (60 * 60 * 1000)));
   };
 
   /** 加载本人订单（服务端 listOrders 会顺带向平台复核「退款中」订单的最新状态并回写）
@@ -337,7 +337,7 @@ const MemberPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refundView, hasRefundingOrder]);
 
-  /** v2.6.0：当前选中申请退款的订单（须已支付/退款失败且在 7 天窗口期内） */
+  /** v2.6.5：当前选中申请退款的订单（须已支付/退款失败且在 24 小时窗口期内） */
   const selectedOrder = refundOrders.find((o) => o.orderId === selectedOrderId) || null;
   /** 一级入口汇总：仍在窗口期内、可自助退款的账单数 */
   const refundableCount = refundOrders.filter(
@@ -357,7 +357,7 @@ const MemberPage: React.FC = () => {
     if (!withinRefundWindow(o)) {
       Taro.showModal({
         title: '已超自助退款期',
-        content: `该订单已超过支付后 7 天自助退款窗口期，无法在此直接退款，请电话联系客服 ${DEV_CONTACT_PHONE} 人工处理。`,
+        content: `该订单已超过支付后 24 小时自助退款窗口期，无法在此直接退款，请电话联系客服 ${DEV_CONTACT_PHONE} 说明原因后由客服处理。`,
         showCancel: false,
         confirmText: '知道了'
       });
@@ -393,7 +393,7 @@ const MemberPage: React.FC = () => {
     if (!withinRefundWindow(selectedOrder)) {
       Taro.showModal({
         title: '已超自助退款期',
-        content: `该订单已超过支付后 7 天自助退款窗口期，无法在此直接退款，请电话联系客服 ${DEV_CONTACT_PHONE} 人工处理。`,
+        content: `该订单已超过支付后 24 小时自助退款窗口期，无法在此直接退款，请电话联系客服 ${DEV_CONTACT_PHONE} 说明原因后由客服处理。`,
         showCancel: false,
         confirmText: '知道了'
       });
@@ -572,7 +572,7 @@ const MemberPage: React.FC = () => {
         ))}
       </View>
 
-      {/* 售后与退款（v2.6.0）：一级入口卡 → 二级账单页（按单退款，7 天窗口期，原因必填）。
+      {/* 售后与退款（v2.6.0）：一级入口卡 → 二级账单页（按单退款，24 小时窗口期，原因必填）。
           v2.6.0 修复：两分支根节点为同类型无 key 的 View 时，React 原地 diff 触发 Taro 模板引擎
           「Cannot read properties of undefined (reading '_num')」崩溃（commit 中断后所有后续
           setState 失效，页面永久卡在加载中）——加 key 强制整树卸载重挂，规避原地修补。 */}
@@ -586,7 +586,7 @@ const MemberPage: React.FC = () => {
               </Text>
             </View>
             <Text className={styles.refundTip}>
-              支付问题或退款请先电话联系开发者确认；退款须在支付成功后 7 天内自助申请，超过 7 天请联系客服人工处理；退款成功后会员等级自动还原至购买前状态，退款金额原路退回（预计 1–3 个工作日到账）。
+              支付问题或退款请先电话联系开发者确认；支付成功后 24 小时内可全额自助退款，超过 24 小时自助退款入口关闭（不可再次自助退款），需电话联系客服说明原因后由客服处理；退款成功后会员等级自动还原至购买前状态，退款金额原路退回（预计 1–3 个工作日到账）。
             </Text>
             {/* v2.6.3：入口对所有用户开放（退款还原成 free 档后仍可查看账单与退款进度） */}
             {CLOUD_READY && FEATURES.paymentEnabled && (
@@ -625,7 +625,7 @@ const MemberPage: React.FC = () => {
               </Text>
             </View>
             <Text className={styles.refundTip}>
-              自助退款窗口期为支付成功后 7 天内；申请退款须填写退款原因并提交申请，受理后金额原路退回（预计 1–3 个工作日到账），会员等级自动还原。超过 7 天的账单无法在此自助退款，请电话联系客服 {DEV_CONTACT_PHONE} 人工处理。
+              自助退款窗口期为支付成功后 24 小时内（全额退款）；申请退款须填写退款原因并提交申请，受理后金额原路退回（预计 1–3 个工作日到账），会员等级自动还原。超过 24 小时后自助退款入口关闭、不可再次自助退款，需电话联系客服 {DEV_CONTACT_PHONE} 说明原因后由客服处理。
             </Text>
             <View className={styles.refundBody}>
               {refundLoading ? (
@@ -658,7 +658,7 @@ const MemberPage: React.FC = () => {
                         (inWindow ? (
                           selected ? (
                             <Text className={styles.refundSelectedTip}>
-                              已选中本单（窗口期剩余 {daysLeftOfWindow(o)} 天），请在下方填写退款原因并提交申请
+                              已选中本单（窗口期剩余 {daysLeftOfWindow(o)} 小时），请在下方填写退款原因并提交申请
                             </Text>
                           ) : (
                             // v2.6.4：小号弱化按钮（与状态角标同级视觉），点击先弹「是否需要退款？」确认
@@ -671,7 +671,7 @@ const MemberPage: React.FC = () => {
                           )
                         ) : (
                           <Text className={styles.refundExpiredTip}>
-                            已超 7 天自助退款期，请联系客服 {DEV_CONTACT_PHONE} 人工处理
+                            已超 24 小时自助退款期，请联系客服 {DEV_CONTACT_PHONE} 说明原因后由客服处理
                           </Text>
                         ))}
                     </View>
@@ -683,7 +683,7 @@ const MemberPage: React.FC = () => {
                   <Text className={styles.refundLabel}>
                     退款订单：{TIERS[selectedOrder.tier].label}
                     {selectedOrder.upgrade ? '（升级）' : ''} · {fenToYuan(selectedOrder.totalFee)} ·{' '}
-                    {fmtDate(selectedOrder.paidAt)}（窗口期剩余 {daysLeftOfWindow(selectedOrder)} 天）
+                    {fmtDate(selectedOrder.paidAt)}（窗口期剩余 {daysLeftOfWindow(selectedOrder)} 小时）
                   </Text>
                   <Text className={styles.refundReasonTip}>
                     提示：申请退款须填写退款原因并提交申请，受理后自动原路退回。
