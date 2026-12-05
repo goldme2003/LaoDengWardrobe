@@ -4,6 +4,7 @@ import Taro from '@tarojs/taro';
 import dayjs from 'dayjs';
 import { useWardrobeStore } from '@/store/useWardrobeStore';
 import { MAX_PHOTOS, themeVarsOf } from '@/data/presets';
+import { pickPhotos } from '@/utils/photo-picker';
 import styles from './index.module.scss';
 
 const WEEK_LABELS = ['日', '一', '二', '三', '四', '五', '六'];
@@ -52,20 +53,12 @@ const DiaryPage: React.FC = () => {
   };
 
   const addPhotos = async (source: 'camera' | 'album') => {
-    try {
-      const res = await Taro.chooseImage({
-        count: source === 'album' ? MAX_PHOTOS : 1,
-        sizeType: ['compressed'],
-        sourceType: [source === 'camera' ? 'camera' : 'album']
-      });
-      const paths = res.tempFilePaths || [];
-      if (paths.length > 0) {
-        addDiaryEntry(selectedDate, paths.slice(0, MAX_PHOTOS));
-        console.info('[Diary] 记录着装, date =', selectedDate, '照片数 =', paths.length);
-        Taro.showToast({ title: '已记录', icon: 'success' });
-      }
-    } catch (e) {
-      console.warn('[Diary] 选择照片取消或失败', e);
+    // v2.6.9：改用带隐私授权与失败反馈的选图（真机 chooseImage 被隐私校验拦截时不再「无反应」）
+    const paths = await pickPhotos({ count: source === 'album' ? MAX_PHOTOS : 1, source });
+    if (paths) {
+      addDiaryEntry(selectedDate, paths.slice(0, MAX_PHOTOS));
+      console.info('[Diary] 记录着装, date =', selectedDate, '照片数 =', paths.length);
+      Taro.showToast({ title: '已记录', icon: 'success' });
     }
   };
 

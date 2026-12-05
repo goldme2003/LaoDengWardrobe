@@ -5,6 +5,7 @@ import dayjs from 'dayjs';
 import OptionSelector from '@/components/OptionSelector';
 import { useWardrobeStore } from '@/store/useWardrobeStore';
 import { TYPE_PRESETS, themeVarsOf } from '@/data/presets';
+import { pickPhotos } from '@/utils/photo-picker';
 import styles from './index.module.scss';
 
 const NOTE_MAX_LEN = 200;
@@ -48,16 +49,10 @@ const TryoutEditPage: React.FC = () => {
   }, []);
 
   const addPhoto = async (source: 'camera' | 'album') => {
-    try {
-      const res = await Taro.chooseImage({
-        count: source === 'album' ? 9 - photos.length : 1,
-        sizeType: ['compressed'],
-        sourceType: [source === 'camera' ? 'camera' : 'album']
-      });
-      const paths = res.tempFilePaths || [];
+    // v2.6.9：改用带隐私授权与失败反馈的选图（真机 chooseImage 被隐私校验拦截时不再「无反应」）
+    const paths = await pickPhotos({ count: source === 'album' ? 9 - photos.length : 1, source });
+    if (paths) {
       setPhotos((prev) => [...prev, ...paths].slice(0, 9));
-    } catch (e) {
-      console.warn('[TryoutEdit] 选择照片取消或失败', e);
     }
   };
 
