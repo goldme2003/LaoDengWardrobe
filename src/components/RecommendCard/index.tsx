@@ -18,6 +18,8 @@ export interface OutfitVM {
   reason: string;
   items: ClothingItem[];
   source: 'hunyuan' | 'fallback';
+  /** v2.6.6：是否已被用户采纳加入「今日备选套装」（仅衣橱页缓存套携带） */
+  adopted?: boolean;
 }
 
 interface Props {

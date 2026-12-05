@@ -34,7 +34,9 @@ const APP_LAUNCH_FLAG = 'ldw_app_launched';
 /** v1.7.0：启动定位刷新标记（由 app.tsx useLaunch 写入），首次进入首页时自动定位并刷新城市 */
 const APP_GEO_FLAG = 'ldw_geo_refresh';
 
-/** 衣柜首页（PRD FR-06/FR-09）：天气 + 衣橱切换 + 筛选 + 手风琴分组衣物列表 */
+/** 衣柜首页（PRD FR-06/FR-09）：天气 + 衣橱切换 + 筛选 + 手风琴分组衣物列表
+ * v2.6.6：今日备选套装改为纯用户驱动——生成/缓存不再自动进入备选区，仅用户点击推荐卡
+ * 「一键采纳到明日穿搭」后加入备选（adopted 标记持久化）；长按移出 = 取消备选 */
 const WardrobePage: React.FC = () => {
   const wardrobes = useWardrobeStore((s) => s.wardrobes);
   const currentWardrobeId = useWardrobeStore((s) => s.currentWardrobeId);
@@ -61,8 +63,8 @@ const WardrobePage: React.FC = () => {
   // v1.10.0：明日推荐当天缓存（按衣橱隔离，跨天自动重置）
   const dailyOutfitsMap = useWardrobeStore((s) => s.dailyOutfits);
   const appendDailyOutfit = useWardrobeStore((s) => s.appendDailyOutfit);
-  // v2.2.5：今日备选套装——长按移出全部衣物后记住「已移出」，避免渲染时回落成整套预览
-  const [movedOutSets, setMovedOutSets] = useState<string[]>([]);
+  // v2.6.6：备选标记更新（采纳加入备选 / 移出取消备选）
+  const markDailyOutfitAdopted = useWardrobeStore((s) => s.markDailyOutfitAdopted);
   // v1.12.0：自定义搭配场景（「＋ 场景」手输入库，如 相亲/约会/婚礼）
   const customScenes = useWardrobeStore((s) => s.customScenes);
   const addCustomScene = useWardrobeStore((s) => s.addCustomScene);
@@ -320,8 +322,6 @@ const WardrobePage: React.FC = () => {
     lastScrollTop.current = 0;
     activeTypeRef.current = '';
     setActiveType('');
-    // v2.2.5：切换衣橱后重置「已移出」的备选套装标记
-    setMovedOutSets([]);
   }, [currentWardrobeId]);
 
   // v0.6：明日穿搭已选件数（剔除已删除衣物）
@@ -407,6 +407,8 @@ const WardrobePage: React.FC = () => {
         sceneLabel: e.sceneLabel,
         reason: e.reason,
         source: e.source,
+        // v2.6.6：adopted = 用户已点「一键采纳到明日穿搭」（历史缓存无该字段视为 false）
+        adopted: !!e.adopted,
         items: e.itemIds.map((id) => itemMap.get(id)).filter(Boolean) as ClothingItem[]
       }))
       .filter((vm) => {
@@ -418,22 +420,20 @@ const WardrobePage: React.FC = () => {
       });
   }, [cachedEntries, itemMap]);
 
-  // v2.2.5：当前仍展示的备选套装（长按移出整套后隐藏；全部移出时提示「无备选套装」）
-  const visibleSets = useMemo(
-    () => cachedVMs.filter((vm) => !movedOutSets.includes(vm.id)),
-    [cachedVMs, movedOutSets]
-  );
+  // v2.6.6：今日备选套装 = 用户主动采纳（adopted）的缓存套——生成/缓存本身不再自动进入
+  // 备选区（移除自动添加）；长按移出 = 取消备选（adopted 置 false，持久生效）
+  const visibleSets = useMemo(() => cachedVMs.filter((vm) => vm.adopted), [cachedVMs]);
 
   // v1.18.0：自选套——明日穿搭中不属于任何备选套的衣物聚合为一套
-  // （来源：衣橱长按加入或手动勾选；与备选套并列展示，点击卡片整体取消）
+  // v2.6.6：备选套口径 = 已采纳（adopted）套装；未采纳的推荐套衣物不占备选归属
   const customSetItems = useMemo(() => {
     const inSets = new Set<string>();
-    cachedVMs.forEach((vm) => vm.items.forEach((it) => inSets.add(it.id)));
+    visibleSets.forEach((vm) => vm.items.forEach((it) => inSets.add(it.id)));
     return tomorrowIds
       .filter((id) => !inSets.has(id))
       .map((id) => itemMap.get(id))
       .filter((it): it is ClothingItem => !!it);
-  }, [tomorrowIds, cachedVMs, itemMap]);
+  }, [tomorrowIds, visibleSets, itemMap]);
 
   // v1.10.0（问题3）：普通版建议只依据衣橱主人性别、年龄与明日天气，文案简短
   const basicReason = useCallback(
@@ -745,8 +745,12 @@ const WardrobePage: React.FC = () => {
   const handleAdopt = useCallback(() => {
     if (!currentOutfit) return;
     adoptTomorrowItems(currentOutfit.items.map((it) => it.id));
+    // v2.6.6：一键采纳 = 将当前套装加入「今日备选套装」（备选状态仅由用户主动操作触发）
+    if (currentOutfit.id && currentOutfit.id !== 'trip' && currentOutfit.id !== 'local-trip') {
+      markDailyOutfitAdopted(currentWardrobeId, currentOutfit.id, true);
+    }
     Taro.showToast({ title: '已加入明日穿搭', icon: 'success' });
-  }, [currentOutfit, adoptTomorrowItems]);
+  }, [currentOutfit, adoptTomorrowItems, markDailyOutfitAdopted, currentWardrobeId]);
 
   // v1.12.0：场景切换/点击——
   // ① 该场景今日已有推荐 → 直接跳转展示对应缓存套（高亮场景可回看，不重复生成）；
@@ -1105,19 +1109,22 @@ const WardrobePage: React.FC = () => {
 
           {/* v1.17.1：今日备选套装（首页推荐缓存）——点击套装应用；v1.20.5：长按图片移出单件
               v2.2.5：长按移出最后一件后不再回退成整套预览（原逻辑 picked 为空即回落全套，
-              表现为「删掉最后一件又变回两件」）；整套移出后隐藏卡片，全部移出显示「无备选套装」 */}
+              表现为「删掉最后一件又变回两件」）；整套移出后隐藏卡片，全部移出显示「无备选套装」
+              v2.6.6：备选区仅展示用户已主动采纳（adopted）的套装——生成/缓存不再自动进入备选；
+              长按移出 = 取消备选（adopted=false 持久），点击应用 = 恢复/保持备选（adopted=true） */}
           {planGroups.length > 0 && visibleSets.length > 0 && (
             <View className={styles.planSets}>
               <Text className={styles.planSectionTitle}>今日备选套装（点击套装应用 · 长按图片移出）</Text>
               {visibleSets.map((vm) => {
-                const idx = cachedVMs.findIndex((v) => v.id === vm.id);
+                const idx = visibleSets.findIndex((v) => v.id === vm.id);
                 const setNo = PLAN_SET_CN[idx] || idx + 1;
                 // 套内展示跟随实际勾选（picked）：已应用（或部分移出）时只展示仍在明日穿搭中的衣物
                 const picked = vm.items.filter((it) => tomorrowIds.includes(it.id));
                 const active = vm.items.length > 0 && picked.length === vm.items.length;
                 const shown = picked.length > 0 ? picked : vm.items;
                 const moveOutSet = () => {
-                  setMovedOutSets((prev) => (prev.includes(vm.id) ? prev : [...prev, vm.id]));
+                  // v2.6.6：移出整套 = 取消备选（持久），订单仍生效的套装不再展示
+                  markDailyOutfitAdopted(currentWardrobeId, vm.id, false);
                   Taro.showToast({ title: `已将第${setNo}套装移出备选`, icon: 'none' });
                 };
                 const removeItem = (it: ClothingItem) => {
@@ -1135,8 +1142,8 @@ const WardrobePage: React.FC = () => {
                     key={vm.id}
                     className={`${styles.planSetCard} ${active ? styles.planSetCardActive : ''}`}
                     onClick={() => {
-                      // 重新应用时同时取消「已移出」标记
-                      setMovedOutSets((prev) => prev.filter((k) => k !== vm.id));
+                      // v2.6.6：应用套装时保持/恢复备选状态（用户主动操作为唯一触发源）
+                      markDailyOutfitAdopted(currentWardrobeId, vm.id, true);
                       adoptTomorrowItems(vm.items.map((it) => it.id));
                       Taro.showToast({ title: `已选第${setNo}套装为明日穿搭`, icon: 'success' });
                     }}
@@ -1214,8 +1221,8 @@ const WardrobePage: React.FC = () => {
               <Text className={styles.planSectionTitle}>无备选套装</Text>
               <Text className={styles.planSectionTip}>
                 {cachedVMs.length > 0
-                  ? '今日备选套装已全部移出，点击「‹ 返回」后可在推荐卡重新生成搭配'
-                  : '回到衣橱长按衣物即可加入明日穿搭；也可在上方推荐卡生成今日备选套装'}
+                  ? '在上方推荐卡点击「一键采纳到明日穿搭」即可将搭配加入备选'
+                  : '在上方推荐卡点击「一键采纳到明日穿搭」加入备选，或回到衣橱长按衣物加入明日穿搭'}
               </Text>
             </View>
           )}

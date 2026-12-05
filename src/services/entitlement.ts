@@ -100,6 +100,11 @@ export interface DailyOutfitEntry {
   reason: string;
   itemIds: string[];
   source: 'hunyuan' | 'fallback';
+  /**
+   * v2.6.6：是否已加入「今日备选套装」——仅用户点击「一键采纳到明日穿搭」后为 true，
+   * 长按移出备选后为 false；生成/缓存本身不进入备选区（历史缓存无此字段视为 false）
+   */
+  adopted?: boolean;
 }
 
 /** 明日推荐当天缓存（key = 衣橱id），day 与当日不符视为过期（空列表） */

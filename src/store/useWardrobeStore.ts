@@ -275,6 +275,8 @@ export interface WardrobeStore extends LdwData {
   recordBatchImportUse: () => void;
   /** v1.10.0：追加一套今日明日推荐缓存（跨天自动重置；数量上限由调用方按会员档位把关） */
   appendDailyOutfit: (wardrobeId: string, entry: Omit<DailyOutfitEntry, 'id'>) => void;
+  /** v2.6.6：标记某套今日推荐是否已加入「今日备选套装」——采纳 true / 移出 false；跨天缓存不更新 */
+  markDailyOutfitAdopted: (wardrobeId: string, entryId: string, adopted?: boolean) => void;
   /** v1.12.0：新增自定义搭配场景（≤6 字，去重），失败返回错误文案 */
   addCustomScene: (value: string) => string | null;
   /** v1.12.0：删除自定义搭配场景（已被今日推荐缓存引用时不可删除） */
@@ -801,6 +803,24 @@ export const useWardrobeStore = create<WardrobeStore>((set, get) => {
           memberUsage: { ...usage, dailyOutfitUsed: usedCount }
         }
       );
+    },
+
+    // v2.6.6：仅更新当日缓存中指定套的 adopted 标记（采纳加入备选 / 移出取消备选）；
+    // 缓存跨天过期后不更新（空操作）
+    markDailyOutfitAdopted: (wardrobeId, entryId, adopted = true) => {
+      const s = get();
+      const day = todayKey();
+      const cache = s.dailyOutfits[wardrobeId];
+      if (!cache || cache.day !== day) return;
+      commit({
+        dailyOutfits: {
+          ...s.dailyOutfits,
+          [wardrobeId]: {
+            day,
+            list: cache.list.map((e) => (e.id === entryId ? { ...e, adopted } : e))
+          }
+        }
+      });
     },
 
     addCustomScene: (value) => {
