@@ -25,6 +25,20 @@
   box-shadow: $shadow-card;
 }
 
+/* v2.6.10：左图右详情布局 */
+.topRow {
+  display: flex;
+  align-items: flex-start;
+  margin-bottom: $spacing-sm;
+}
+
+.photoCol {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  margin-right: $spacing-md;
+}
+
 .photoRow {
   display: flex;
   align-items: center;
@@ -33,8 +47,8 @@
 }
 
 .photo {
-  width: 176rpx;
-  height: 176rpx;
+  width: 144rpx;
+  height: 144rpx;
   border-radius: var(--w-radius, $radius-md);
   margin-right: $spacing-sm;
   margin-bottom: $spacing-sm;
@@ -42,8 +56,8 @@
 }
 
 .photoPlaceholder {
-  width: 176rpx;
-  height: 176rpx;
+  width: 144rpx;
+  height: 144rpx;
   border-radius: var(--w-radius, $radius-md);
   background: $color-bg-hover;
   display: flex;
@@ -59,6 +73,12 @@
 .moreCount {
   font-size: $font-size-sm;
   color: $color-text-tertiary;
+}
+
+/* v2.6.10：右侧详情列（名称/价格/品牌/尺码/颜色/备注），备注最多展示 4 行 */
+.infoCol {
+  flex: 1;
+  min-width: 0;
 }
 
 .infoRow {
@@ -107,11 +127,13 @@
 }
 
 .note {
-  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
   font-size: $font-size-sm;
   color: var(--w-text2, $color-text-secondary);
   line-height: $line-height-normal;
-  margin-bottom: $spacing-xs;
 }
 
 .time {

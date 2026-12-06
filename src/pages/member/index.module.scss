@@ -364,6 +364,113 @@
   color: #ffffff;
 }
 
+/* v2.6.0：售后一级/二级视图（账单二级页 + 按单退款 + 7 天窗口期） */
+.refundPane {
+  display: block;
+}
+
+.refundEnterBtn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 20rpx;
+  padding: 20rpx 24rpx;
+  border-radius: $radius-md;
+  background: rgba(176, 125, 80, 0.1);
+  border: 1px solid rgba(176, 125, 80, 0.28);
+}
+
+.refundEnterBtnText {
+  font-size: $font-size-sm;
+  color: #b07d50;
+  font-weight: $font-weight-medium;
+}
+
+.refundEnterArrow {
+  font-size: $font-size-md;
+  color: #b07d50;
+}
+
+.refundBackBtn {
+  flex-shrink: 0;
+  padding: 6rpx 16rpx;
+  margin-right: 12rpx;
+  border-radius: $radius-round;
+  background: rgba(176, 125, 80, 0.12);
+}
+
+.refundBackText {
+  font-size: $font-size-xs;
+  color: #b07d50;
+}
+
+.refundItem {
+  padding: 16rpx 0;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.04);
+
+  &:last-child {
+    border-bottom: none;
+  }
+
+  /* 行内信息区不再自带分隔线（分隔由 refundItem 承担） */
+  .refundRow {
+    padding: 0;
+    border-bottom: none;
+  }
+}
+
+/* v2.6.4：申请退款弱化为小号角标级按钮（与「生效中」状态角标同级视觉，避免「易退款」错觉） */
+.refundRowAction {
+  align-self: flex-start;
+  margin-top: 12rpx;
+  padding: 4rpx 20rpx;
+  border-radius: $radius-round;
+  background: rgba(176, 125, 80, 0.12);
+  border: 1px solid rgba(176, 125, 80, 0.3);
+}
+
+.refundRowActionText {
+  font-size: 20rpx;
+  color: #b07d50;
+}
+
+.refundFormCancel {
+  align-self: flex-start;
+  margin-top: 14rpx;
+  padding: 4rpx 18rpx;
+  border-radius: $radius-round;
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.refundFormCancelText {
+  font-size: 20rpx;
+  color: $color-text-tertiary;
+}
+
+.refundSelectedTip {
+  display: block;
+  margin-top: 10rpx;
+  font-size: 20rpx;
+  line-height: 1.5;
+  color: #b07d50;
+}
+
+.refundExpiredTip {
+  display: block;
+  margin-top: 10rpx;
+  font-size: 20rpx;
+  line-height: 1.5;
+  color: $color-text-tertiary;
+}
+
+.refundReasonTip {
+  display: block;
+  margin-bottom: 10rpx;
+  font-size: 20rpx;
+  line-height: 1.5;
+  color: $color-text-tertiary;
+}
+
 .footTip {
   display: block;
   font-size: $font-size-xs;

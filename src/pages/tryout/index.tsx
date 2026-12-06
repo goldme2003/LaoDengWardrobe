@@ -72,44 +72,50 @@ const TryoutPage: React.FC = () => {
       ) : (
         list.map((t) => (
           <View key={t.id} className={styles.card}>
-            <View className={styles.photoRow}>
-              {(t.photos || []).slice(0, 3).map((p, i) => (
-                <Image
-                  key={`${p}_${i}`}
-                  className={styles.photo}
-                  src={p}
-                  mode='aspectFill'
-                  onClick={() => Taro.previewImage({ urls: t.photos, current: p }).catch(() => undefined)}
-                />
-              ))}
-              {(t.photos || []).length > 3 && (
-                <Text className={styles.moreCount}>+{(t.photos || []).length - 3}</Text>
-              )}
-              {(t.photos || []).length === 0 && (
-                <View className={styles.photoPlaceholder}>
-                  <Text className={styles.photoPlaceholderText}>暂无图片</Text>
+            {/* v2.6.10：左图右详情——备注/试穿感受（note）、品牌、尺码、价格、颜色展示在图片旁 */}
+            <View className={styles.topRow}>
+              <View className={styles.photoCol}>
+                {(t.photos || []).slice(0, 3).map((p, i) => (
+                  <Image
+                    key={`${p}_${i}`}
+                    className={styles.photo}
+                    src={p}
+                    mode='aspectFill'
+                    onClick={() => Taro.previewImage({ urls: t.photos, current: p }).catch(() => undefined)}
+                  />
+                ))}
+                {(t.photos || []).length > 3 && (
+                  <Text className={styles.moreCount}>+{(t.photos || []).length - 3}</Text>
+                )}
+                {(t.photos || []).length === 0 && (
+                  <View className={styles.photoPlaceholder}>
+                    <Text className={styles.photoPlaceholderText}>暂无图片</Text>
+                  </View>
+                )}
+              </View>
+
+              <View className={styles.infoCol}>
+                <View className={styles.infoRow}>
+                  <Text className={styles.name}>{t.name}</Text>
+                  {t.price ? <Text className={styles.price}>¥{t.price}</Text> : null}
                 </View>
-              )}
+                <View className={styles.metaRow}>
+                  {t.brand ? <Text className={styles.meta}>品牌：{t.brand}</Text> : null}
+                  {t.size ? <Text className={styles.meta}>尺码：{t.size}</Text> : null}
+                  {t.color ? (
+                    <View className={styles.colorMeta}>
+                      <View
+                        className={styles.colorDot}
+                        style={{ background: COLOR_HEX_MAP[t.color] || '#C9C2B8' }}
+                      />
+                      <Text className={styles.meta}>{t.color}</Text>
+                    </View>
+                  ) : null}
+                </View>
+                {t.note ? <Text className={styles.note}>{t.note}</Text> : null}
+              </View>
             </View>
 
-            <View className={styles.infoRow}>
-              <Text className={styles.name}>{t.name}</Text>
-              {t.price ? <Text className={styles.price}>¥{t.price}</Text> : null}
-            </View>
-            <View className={styles.metaRow}>
-              {t.brand ? <Text className={styles.meta}>品牌：{t.brand}</Text> : null}
-              {t.size ? <Text className={styles.meta}>尺码：{t.size}</Text> : null}
-              {t.color ? (
-                <View className={styles.colorMeta}>
-                  <View
-                    className={styles.colorDot}
-                    style={{ background: COLOR_HEX_MAP[t.color] || '#C9C2B8' }}
-                  />
-                  <Text className={styles.meta}>{t.color}</Text>
-                </View>
-              ) : null}
-            </View>
-            {t.note ? <Text className={styles.note}>{t.note}</Text> : null}
             <Text className={styles.time}>{formatDateTime(t.createdAt)}</Text>
 
             <View className={styles.actions}>

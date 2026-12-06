@@ -1,9 +1,7 @@
 /** 会员配置文件（v2.3.0）
  * 三档会员（普通 free / VIP / SVIP）的全部可调参数集中于此：门控、会员中心页、额度计数均从这里取值。
  * 后续调整会员策略只需改本文件并重新构建（npm run build:weapp）；需要新增权益项时，
- * 在 TierConfig 中加字段（默认值写入 TIERS 三档）并在 BENEFIT_ROWS 中加一行展示即可，无需改页面。
- *
- * ⚠ 上线部署前必改：TEST_QUOTA_BONUS 需置回 0（测试期为每个档位的生图/推荐额度临时 +10）。 */
+ * 在 TierConfig 中加字段（默认值写入 TIERS 三档）并在 BENEFIT_ROWS 中加一行展示即可，无需改页面。 */
 
 export type MemberTier = 'free' | 'vip' | 'svip';
 
@@ -88,10 +86,8 @@ export const TIERS: Record<MemberTier, TierConfig> = {
 
 export const TIER_ORDER: MemberTier[] = ['free', 'vip', 'svip'];
 
-/** ⚠ 测试期额度加成（v2.3.0）：为方便测试，三个档位的生图（seasonalPerDay）与推荐（dailyOutfits）
- * 每日额度统一 +10（如 VIP 1→11 张/天、2→12 套/天）。
- * ⚠ 上线部署前必须置回 0，恢复各档位生产额度。 */
-export const TEST_QUOTA_BONUS = 10;
+/** 测试期额度加成（v2.3.0 引入，v2.6.11 上线前置回 0）：0 = 各档位按 TIERS 生产额度生效。 */
+export const TEST_QUOTA_BONUS = 0;
 
 /** 取档位配置（所有门控与展示统一入口）：在基线上叠加测试期加成（仅数值字段，null/0 权益不动）。 */
 export const tierOf = (tier: MemberTier | undefined | ''): TierConfig => {

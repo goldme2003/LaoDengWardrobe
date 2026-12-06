@@ -6,7 +6,8 @@
  *              或 { code:'ALREADY_MEMBER'|'NOT_CONFIGURED'|'BAD_PARAM'|'PAY_ERROR'|'DB_ERROR', message?, provider? }
  *   queryOrder  → { code:'OK'|'NOT_PAID'|'BAD_PARAM'|'NOT_CONFIGURED', delivered?, tier?, message?, provider? }
  *   listOrders  → { code:'OK', orders:[...] }
- *   refundOrder → { code:'OK'|'REFUND_IN_PROGRESS'|'ALREADY_REFUNDED'|'REFUND_FAILED'|..., ... }
+ *   refundOrder → { code:'OK'|'REFUND_IN_PROGRESS'|'ALREADY_REFUNDED'|'REFUND_WINDOW_EXPIRED'|'REFUND_FAILED'|..., ... }
+ *   （v2.6.5：refundOrder 自助退款窗口期为支付成功后 24 小时——超期返回 REFUND_WINDOW_EXPIRED，须联系客服说明原因人工处理）
  * 模式说明（v2.5.0）：需求方商户号为「普通商户（直连）」，无下属特约商户——按需求方确认由最初的
  * 服务商模式（/v3/pay/partner/...）改为直连模式：
  *   1. JSAPI 下单：POST /v3/pay/transactions/jsapi（appid + mchid + payer.openid，无 sp/sub 字段）；
@@ -20,7 +21,7 @@
  *   6. 请求签名：Authorization: WECHATPAY2-SHA256-RSA2048（五段式签名串，商户私钥 RSA-SHA256）；
  *   7. 发货：以回调推送（TRANSACTION.SUCCESS）为主，推送丢失由 queryOrder 查单兜底补发货；
  *      发货前校验金额与订单一致（防篡改）；会员档位以云端 members 集合为唯一权威。
- * 价格说明：VIP 1990 分 / SVIP 2990 分（与 src/config/membership.ts 一致），测试期经 WP_PRICE_* 覆盖；
+ * 价格说明：VIP 1990 分 / SVIP 2990 分（与 src/config/membership.ts 一致，v2.6.11 起固定正式价）；
  *   VIP 升级 SVIP 补差价 = 两档差额。 */
 const cloud = require('wx-server-sdk');
 const crypto = require('crypto');
@@ -29,10 +30,11 @@ const https = require('https');
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 const db = cloud.database();
 
-/** 档位价格（分，须与 MP 端 src/config/membership.ts 的 price 保持一致；测试价经环境变量覆盖） */
+/** 档位价格（分）：正式价 VIP 1990（¥19.9）/ SVIP 2990（¥29.9），与 MP 端 src/config/membership.ts 保持一致。
+ * v2.6.11 上线版起固定为正式价，不再经 WP_PRICE_* 环境变量覆盖（测试期覆盖机制已移除，避免遗留测试价导致误收款）。 */
 const TIERS = {
-  vip: { label: 'VIP', totalFee: Number(process.env.WP_PRICE_VIP) || 1990 },
-  svip: { label: 'SVIP', totalFee: Number(process.env.WP_PRICE_SVIP) || 2990 }
+  vip: { label: 'VIP', totalFee: 1990 },
+  svip: { label: 'SVIP', totalFee: 2990 }
 };
 
 /** 直连商户凭据（全部经云函数环境变量注入；统一 trim 防御粘贴首尾空格污染） */
@@ -335,12 +337,12 @@ exports.main = async (event = {}) => {
     // v2.2.0 起：VIP 升级 SVIP 仅补差价（升级单金额 = SVIP 价 − VIP 价，权益直接覆盖）
     const isUpgrade = tier === 'svip' && current === 'vip';
     const totalFee = isUpgrade ? TIERS.svip.totalFee - TIERS.vip.totalFee : TIERS[tier].totalFee;
-    // 金额守卫：amount.total 须为整数分（环境变量误填「元」小数时给出明确提示，而非微信侧晦涩报错）
+    // 金额守卫：amount.total 须为整数分（配置异常时给出明确提示，而非微信侧晦涩报错）
     if (!Number.isInteger(totalFee) || totalFee < 1) {
       console.error('[member] 价格配置非法:', tier, totalFee);
       return {
         code: 'BAD_PARAM',
-        message: `价格配置错误（${tier} = ${totalFee}）：WP_PRICE_VIP / WP_PRICE_SVIP 单位为「分」且须为整数，如 0.1 元填 10`,
+        message: `价格配置错误（${tier} = ${totalFee}）：价格须为整数分（VIP 1990 / SVIP 2990）`,
       };
     }
     // 业务单号：8–32 位、仅字母/数字/_/-、不以下划线开头（官方要求）
@@ -485,11 +487,15 @@ exports.main = async (event = {}) => {
   // ---------- 订单列表（售后卡展示 + 退款状态复核） ----------
   if (action === 'listOrders') {
     try {
+      // v2.6.2：仅返回「已支付」账单（paid/refunding/refunded/refund_failed）——未支付/已关闭
+      // 订单（paidAt 为空）不是账单，此前被一并展示为「VIP · ¥0.10 · -」，且可能把真正的
+      // 已支付账单挤出 limit(10) 列表；按状态过滤并按支付时间倒序、限额放宽到 20 笔
+      const _ = db.command;
       const res = await db
         .collection('orders')
-        .where({ openid: OPENID })
-        .orderBy('createdAt', 'desc')
-        .limit(10)
+        .where({ openid: OPENID, status: _.in(['paid', 'refunding', 'refunded', 'refund_failed']) })
+        .orderBy('paidAt', 'desc')
+        .limit(20)
         .get();
       const out = [];
       for (const o of res.data || []) {
@@ -559,6 +565,16 @@ exports.main = async (event = {}) => {
     }
     if (order.status !== 'paid' && order.status !== 'refund_failed') {
       return { code: 'BAD_PARAM', message: '订单不可退款' };
+    }
+    // v2.6.5：自助退款窗口期 24 小时（自支付成功起算，与前端展示口径一致）；超期无自助入口，
+    // 须联系客服说明原因后人工处理
+    const REFUND_WINDOW_MS = 24 * 60 * 60 * 1000;
+    const paidAt = Number(order.paidAt) || 0;
+    if (!paidAt || Date.now() - paidAt > REFUND_WINDOW_MS) {
+      return {
+        code: 'REFUND_WINDOW_EXPIRED',
+        message: '已超过支付后 24 小时自助退款期，无法在此直接退款，请联系客服说明原因后由客服处理'
+      };
     }
     // 查单：确认支付状态与实付金额（全额退款 refund = total）
     let transactionId = '';
