@@ -12,6 +12,12 @@ import {
 import { CLOUD_READY } from '@/config/cloud';
 import { FEATURES } from '@/config/features';
 import { callMember, requestPayment, PayParams } from '@/services/member';
+import {
+  requestVirtualPayment,
+  checkIosWechatVersion,
+  describeVpPayError,
+  VirtualPayData
+} from '@/services/pay';
 import styles from './index.module.scss';
 
 /** v2.1.5：支付中订单暂存 key——支付完成后档位未即时生效时，重进本页自动查单补发货（自愈） */
@@ -60,7 +66,10 @@ interface RefundOrderItem {
  * 订单存在时每 10 秒轮询，退款状态自动更新为最新（不再停留旧状态）。
  * v2.6.4：退款操作弱化+两级确认——「申请退款」改为与状态角标同级的小按钮；点击先弹
  * 「是否需要退款？」对话框，确认后才展开原因表单；表单可「取消退款申请」（订单仍生效），
- * 提交时保留二次确认弹窗。 */
+ * 提交时保留二次确认弹窗。
+ * v2.7.0：支付通道切换为微信小程序虚拟支付（wx.requestVirtualPayment 道具直购，全终端合规——
+ * 审核 iOS/安卓虚拟商品须接入虚拟支付；旧直连 JSAPI 通道代码保留为回滚开关），支付成功确认尾段
+ * 与售后/自愈逻辑双通道共用；下单入参增加 Taro.login 的 jsCode（服务端用户态签名）。 */
 const MemberPage: React.FC = () => {
   const memberTier = useWardrobeStore((s) => s.memberTier);
   const setMemberTier = useWardrobeStore((s) => s.setMemberTier);
@@ -157,25 +166,123 @@ const MemberPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // v2.5.0：直连模式 JSAPI 下单 → wx.requestPayment 拉起 → 持续轮询+查单交替确认档位生效
-  // （回调推送为主、查单补发兜底，30 秒窗口内自动生效，无需手动刷新）
+  // v2.7.0：支付通道分发——'virtual' = 虚拟支付合规通道（默认，全终端含 iOS Apple 支付）；
+  // 'wechatpay-direct' = 旧直连通道（代码保留、默认不可达，仅作回滚开关）。
   const handlePay = async (tier: 'vip' | 'svip') => {
     if (payingTier) return;
     if (!CLOUD_READY) {
       Taro.showToast({ title: '请在微信端开通会员', icon: 'none' });
       return;
     }
-    // 开关关闭 = 商户号/凭据尚未配置完成，不发起支付
+    // 开关关闭 = 云端支付凭据尚未配置完成，不发起支付
     if (!FEATURES.paymentEnabled) {
       Taro.showModal({
         title: '会员开通暂未开放',
         content:
-          '微信支付开通配置中（商户号签约、回调地址与凭据配置完成后即开放），敬请期待。',
+          '支付能力开通配置中（虚拟支付开通、道具发布与云函数凭据配置完成后即开放），敬请期待。',
         showCancel: false,
         confirmText: '知道了'
       });
       return;
     }
+    if (FEATURES.payChannel === 'virtual') {
+      await handlePayVirtual(tier);
+    } else {
+      await handlePayDirect(tier);
+    }
+  };
+
+  // v2.7.0：虚拟支付链路（v2.1.0–v2.4.0 已验证实现恢复）——Taro.login 换 jsCode → 服务端签名下单
+  // → wx.requestVirtualPayment 拉起（道具直购 short_series_goods，平台自动路由安卓微信支付/iOS Apple 支付）
+  // → 与直连通道相同的 30 秒轮询 + 查单兜底确认档位生效
+  const handlePayVirtual = async (tier: 'vip' | 'svip') => {
+    if (!checkIosWechatVersion()) return;
+    setPayingTier(tier);
+    Taro.showLoading({ title: '正在发起支付…', mask: true });
+    let payData: VirtualPayData | null = null;
+    let orderId = '';
+    let failMsg = '下单失败，请稍后重试';
+    try {
+      const { code } = await Taro.login();
+      const res = await callMember('createOrder', { tier, jsCode: code });
+      if (res && res.code === 'OK' && res.payData) {
+        payData = res.payData as unknown as VirtualPayData;
+        orderId = String(res.orderId || '');
+        // v2.1.5：暂存订单号——若支付后档位未即时生效，重进本页自动查单补发货
+        try {
+          Taro.setStorageSync(LAST_PAY_ORDER_KEY, orderId);
+        } catch (e) {
+          // 存储失败不影响支付
+        }
+      } else if (res && res.code === 'ALREADY_MEMBER') {
+        failMsg = res.message || '已开通该档位';
+      } else if (res && res.code === 'NOT_CONFIGURED') {
+        failMsg = '虚拟支付开通配置中，请稍后再试';
+      } else if (res && res.code === 'SIGN_ERROR') {
+        failMsg = '支付初始化失败，请重试';
+      } else {
+        failMsg = (res && res.message) || '下单失败，请稍后重试';
+      }
+    } catch (e) {
+      failMsg = '网络异常，请稍后重试';
+    }
+    Taro.hideLoading();
+    if (!payData) {
+      setPayingTier('');
+      Taro.showToast({ title: failMsg, icon: 'none', duration: 2500 });
+      return;
+    }
+    try {
+      await requestVirtualPayment(payData);
+    } catch (e) {
+      // 用户取消或支付失败：官方错误码映射为中文指引（-2 = 用户取消走轻提示）
+      setPayingTier('');
+      const err = e as { errMsg?: string; errCode?: number };
+      const raw = String(err?.errMsg || (e as Error)?.message || '');
+      console.error('[member] requestVirtualPayment fail:', raw, 'errCode =', err?.errCode);
+      if (err?.errCode === -2 || /cancel|取消/i.test(raw)) {
+        Taro.showToast({ title: '支付未完成', icon: 'none' });
+        return;
+      }
+      Taro.showModal({
+        title: '支付未完成',
+        content: describeVpPayError(err?.errCode) || raw.slice(0, 300),
+        showCancel: false,
+        confirmText: '知道了'
+      });
+      return;
+    }
+    await finishPayActivation(tier, orderId);
+  };
+
+  // 支付成功后的公共确认尾段：30 秒窗口内轮询+查单交替确认档位生效（回调推送为主、查单补发兜底）
+  const finishPayActivation = async (tier: 'vip' | 'svip', orderId: string) => {
+    Taro.showLoading({ title: '开通确认中…', mask: true });
+    const newTier = await confirmTierActivation(tier === 'svip' ? 2 : 1, orderId);
+    Taro.hideLoading();
+    setPayingTier('');
+    if (newTier) {
+      try {
+        Taro.removeStorageSync(LAST_PAY_ORDER_KEY);
+      } catch (e) {
+        // 清理失败不影响
+      }
+      setMemberTier(newTier);
+      Taro.showToast({ title: `${TIERS[newTier].label} 开通成功`, icon: 'success', duration: 2000 });
+    } else {
+      // 30 秒窗口仍未生效（回调与查单均未完成）：提示稍后重进页面（自愈机制兜底）
+      Taro.showModal({
+        title: '支付完成，开通确认中',
+        content: '档位生效确认超时，已记录订单（重进本页将自动补单）；通常数秒内即可生效，请稍后重进本页查看。',
+        showCancel: false,
+        confirmText: '知道了'
+      });
+    }
+  };
+
+  // v2.5.0 旧直连通道（wechatpay-direct）：APIv3 JSAPI 下单 → wx.requestPayment 拉起 → 轮询确认。
+  // v2.7.0 起默认不可达（虚拟商品合规要求普通微信支付不得售卖会员），代码完整保留作回滚开关。
+  const handlePayDirect = async (tier: 'vip' | 'svip') => {
     setPayingTier(tier);
     Taro.showLoading({ title: '正在发起支付…', mask: true });
     let payData: PayParams | null = null;
@@ -241,28 +348,8 @@ const MemberPage: React.FC = () => {
       }
       return;
     }
-    // 支付成功：30 秒窗口内轮询+查单交替确认档位生效（回调推送为主、查单补发兜底）
-    Taro.showLoading({ title: '开通确认中…', mask: true });
-    const newTier = await confirmTierActivation(tier === 'svip' ? 2 : 1, orderId);
-    Taro.hideLoading();
-    setPayingTier('');
-    if (newTier) {
-      try {
-        Taro.removeStorageSync(LAST_PAY_ORDER_KEY);
-      } catch (e) {
-        // 清理失败不影响
-      }
-      setMemberTier(newTier);
-      Taro.showToast({ title: `${TIERS[newTier].label} 开通成功`, icon: 'success', duration: 2000 });
-    } else {
-      // 30 秒窗口仍未生效（回调与查单均未完成）：提示稍后重进页面（自愈机制兜底）
-      Taro.showModal({
-        title: '支付完成，开通确认中',
-        content: '档位生效确认超时，已记录订单（重进本页将自动补单）；通常数秒内即可生效，请稍后重进本页查看。',
-        showCancel: false,
-        confirmText: '知道了'
-      });
-    }
+    // 支付成功：与虚拟支付通道共用确认尾段（30 秒轮询 + 查单交替确认档位生效）
+    await finishPayActivation(tier, orderId);
   };
 
   // ---------- 售后与退款 ----------
