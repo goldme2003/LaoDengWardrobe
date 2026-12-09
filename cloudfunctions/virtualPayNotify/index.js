@@ -16,12 +16,13 @@ cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
 const db = cloud.database();
 const RANK = { free: 0, vip: 1, svip: 2 };
 
-/** 道具 ID → 档位（与 member 云函数 PRODUCT_REGISTRY 默认值一致；支持 VP_PRODUCT_* 环境变量覆盖；
+/** 道具 ID → 档位（与 member 云函数 PRODUCT_REGISTRY 默认值一致：vip_member / svip_member /
+ * svip_upgrade，v2.7.1 对齐需求方后台命名；支持 VP_PRODUCT_* 环境变量覆盖；
  * 未知道具返回 ''，不参与交叉校验，按订单登记档位发货） */
 const TIER_BY_PRODUCT = {
-  [process.env.VP_PRODUCT_VIP || 'VIP_Tool']: 'vip',
-  [process.env.VP_PRODUCT_SVIP || 'SVIP_Tool']: 'svip',
-  [process.env.VP_PRODUCT_SVIP_UPGRADE || 'SVIP_Upgrade_Tool']: 'svip'
+  [process.env.VP_PRODUCT_VIP || 'vip_member']: 'vip',
+  [process.env.VP_PRODUCT_SVIP || 'svip_member']: 'svip',
+  [process.env.VP_PRODUCT_SVIP_UPGRADE || 'svip_upgrade']: 'svip'
 };
 
 /** 从任意形态的推送中提取字段：对象直取（支持嵌套/命名空间键）；字符串按 XML 标签正则提取

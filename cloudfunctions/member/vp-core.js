@@ -9,8 +9,8 @@
  *   WX_APPID           小程序 AppID（默认 wx39b06c23f0c0b71e）
  *   WX_APP_SECRET      AppSecret（code2Session 与 stable_token 共用，必填）
  *   VP_PRODUCT_VIP / VP_PRODUCT_SVIP / VP_PRODUCT_SVIP_UPGRADE
- *                      道具 ID 覆盖（默认与 MP 后台历史道具 VIP_Tool / SVIP_Tool / SVIP_Upgrade_Tool 一致，
- *                      v2.1.4 实证教训：代码道具 ID 与后台不符会直接拉起失败）
+ *                      道具 ID 覆盖（默认与 MP 后台实际道具一致：vip_member / svip_member / svip_upgrade，
+ *                      v2.7.1 对齐需求方后台命名；v2.1.4 实证教训：代码道具 ID 与后台不符会直接拉起失败）
  *
  * 签名（官方《虚拟支付签名详解》）：
  *   paySig    = HMAC-SHA256(AppKey, uri + '&' + body)   hex；
@@ -32,11 +32,12 @@ const WX_APP_SECRET = (process.env.WX_APP_SECRET || '').trim();
 const WX_APPID = (process.env.WX_APPID || 'wx39b06c23f0c0b71e').trim();
 
 /** 道具注册表（价格单位：分，必须与 MP 后台道具价格完全一致——goodsPrice 强校验，不一致报 -15013；
- * v2.6.11 起固定正式价 VIP 1990 / SVIP 2990 / 升级补差 1000，后台道具价格须同步恢复正式价） */
+ * v2.6.11 起固定正式价 VIP 1990 / SVIP 2990 / 升级补差 1000，后台道具价格须同步恢复正式价。
+ * v2.7.1：默认道具 ID 对齐需求方 MP 后台实际命名 vip_member / svip_member / svip_upgrade） */
 const PRODUCT_REGISTRY = {
-  [process.env.VP_PRODUCT_VIP || 'VIP_Tool']: { kind: 'membership', tier: 'vip', priceFen: 1990, upgradeOf: '' },
-  [process.env.VP_PRODUCT_SVIP || 'SVIP_Tool']: { kind: 'membership', tier: 'svip', priceFen: 2990, upgradeOf: '' },
-  [process.env.VP_PRODUCT_SVIP_UPGRADE || 'SVIP_Upgrade_Tool']: {
+  [process.env.VP_PRODUCT_VIP || 'vip_member']: { kind: 'membership', tier: 'vip', priceFen: 1990, upgradeOf: '' },
+  [process.env.VP_PRODUCT_SVIP || 'svip_member']: { kind: 'membership', tier: 'svip', priceFen: 2990, upgradeOf: '' },
+  [process.env.VP_PRODUCT_SVIP_UPGRADE || 'svip_upgrade']: {
     kind: 'membership',
     tier: 'svip',
     priceFen: 1000,
