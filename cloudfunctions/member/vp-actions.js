@@ -284,7 +284,7 @@ async function vpQueryOrder(event, OPENID) {
         provider: {
           errcode: res && res.errcode,
           errmsg: String((res && res.errmsg) || '').slice(0, 120),
-          orderRaw: res && res.order ? JSON.stringify(res.order).slice(0, 300) : ''
+          orderRaw: res && res.order ? JSON.stringify(res.order).slice(0, 2000) : ''
         }
       };
     }
@@ -307,7 +307,18 @@ async function vpQueryOrder(event, OPENID) {
 // ==================== 售后退款 ====================
 
 /** 「退款中」订单向平台复核最新状态并回写（query_order：8=用户侧收款完成（退款成功）/
- * 7=退款失败 / 其余含 5 视为退款任务进行中） */
+ * 7=退款失败 / 其余含 5 视为退款任务进行中）。
+ * v2.8.1 超时兜底：实测退款实际完成后平台 status 可能长期停留 5 不翻转为 8（用户已到账、
+ * MP 后台已显示「全部退款」、应答 left_fee=0 且 refund_info 有退款单号，status 仍为 5），
+ * 而官方无独立退款单查询接口。故 status=5 且 left_fee=0（全额退款已商户侧扣款）超过
+ * VP_REFUND_BACKSTOP_HOURS（默认 24，微信退款 SLA 内必到账）仍未见 8/7 时，按退款完成
+ * 回写并还原档位，保证最终一致性。 */
+const REFUND_BACKSTOP_DEFAULT_HOURS = 24;
+function refundBackstopMs() {
+  const h = Number(process.env.VP_REFUND_BACKSTOP_HOURS);
+  return Number.isFinite(h) && h >= 0 ? h * 3600 * 1000 : REFUND_BACKSTOP_DEFAULT_HOURS * 3600 * 1000;
+}
+
 async function refreshVirtualRefundStatus(order) {
   try {
     const { res } = await queryXpayOrder(order.openid, order.outTradeNo);
@@ -336,6 +347,34 @@ async function refreshVirtualRefundStatus(order) {
         .doc(order._id)
         .update({ data: { status: 'refund_failed', updatedAt: now } });
       return 'refund_failed';
+    }
+    // v2.8.1 平台状态不翻转超时兜底（见函数头注释）
+    const leftFee = res && res.order ? Number(res.order.left_fee) : NaN;
+    const acceptedAt = Number(order.refundAcceptedAt) || 0;
+    if (
+      st === 5 &&
+      leftFee === 0 &&
+      acceptedAt > 0 &&
+      now - acceptedAt > refundBackstopMs()
+    ) {
+      await db()
+        .collection('orders')
+        .doc(order._id)
+        .update({
+          data: {
+            status: 'refunded',
+            refundedAt: now,
+            refundFee: Number((res.order && res.order.refund_fee) || 0) || order.totalFee,
+            refundSettledBy: 'backstop-timeout',
+            updatedAt: now
+          }
+        });
+      await restoreMemberTierVirtual(order.openid);
+      console.warn(
+        '[vp] 退款超时兜底回写（平台 status 停留 5 超过', refundBackstopMs() / 3600000, 'h）:',
+        order.outTradeNo
+      );
+      return 'refunded';
     }
     return 'refunding';
   } catch (e) {
