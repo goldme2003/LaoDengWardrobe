@@ -290,6 +290,25 @@ exports.main = async (event = {}) => {
   const { OPENID } = cloud.getWXContext();
   const action = event.action || 'getMember';
 
+  // ---------- v2.7.0 支付通道路由（方案 A：双通道并存）----------
+  // PAY_CHANNEL=virtual（默认，虚拟支付合规通道）：createOrder/queryOrder/refundOrder/listOrders
+  // 统一转调 vp-actions 虚拟支付交易层（vp-core/vp-actions 独立模块，与旧代码无耦合）。
+  // PAY_CHANNEL 配置为其他值（如 direct）时落回下方旧直连 JSAPI 分支——旧代码完整保留，
+  // 虚拟支付通道下不可达（= 不可用状态，不再对外收款；历史 jsapi 单人工售后仍可走直连凭据）。
+  if ((process.env.PAY_CHANNEL || 'virtual').trim() === 'virtual') {
+    const vp = require('./vp-actions.js');
+    vp.bindDb(db);
+    if (action === 'ping') return vp.handleVirtualAction('ping', event, OPENID);
+    if (
+      action === 'createOrder' ||
+      action === 'queryOrder' ||
+      action === 'refundOrder' ||
+      action === 'listOrders'
+    ) {
+      return vp.handleVirtualAction(action, event, OPENID);
+    }
+  }
+
   if (action === 'ping') {
     const c = REQUIRED_CONFIG();
     return {
