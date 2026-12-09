@@ -30,7 +30,7 @@ const AboutPage: React.FC = () => {
         {/* v1.21.0：小程序备案信息 */}
         <View className={styles.aboutRow}>
           <Text className={styles.aboutLabel}>备案号</Text>
-          <Text className={styles.aboutValue}>鄂ICP备2026070203号-1X</Text>
+          <Text className={styles.aboutValue}>鄂ICP备2026074091号-1X</Text>
         </View>
         <Text className={styles.cardTip}>
           当前版本所有数据（照片与衣物档案）保存在本机；开启云同步后，同步范围内的数据另存云端（「我的 →
