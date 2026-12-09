@@ -1,5 +1,5 @@
 export default definePageConfig({
-  navigationBarTitleText: '老登衣柜',
+  navigationBarTitleText: '玩味衣柜',
   enablePullDownRefresh: true,
   backgroundTextStyle: 'light'
 })
