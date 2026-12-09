@@ -531,20 +531,28 @@ async function handleVirtualAction(action, event, OPENID) {
     return { code: 'UNAUTHORIZED', message: '无法获取用户身份' };
   }
   if (action === 'ping') {
-    return { code: 'OK', ...configSummary() };
+    return { code: 'OK', channel: 'virtual-pay', ...configSummary() };
   }
+  let out;
   switch (action) {
     case 'createOrder':
-      return vpCreateOrder(event, OPENID);
+      out = await vpCreateOrder(event, OPENID);
+      break;
     case 'queryOrder':
-      return vpQueryOrder(event, OPENID);
+      out = await vpQueryOrder(event, OPENID);
+      break;
     case 'refundOrder':
-      return vpRefundOrder(event, OPENID);
+      out = await vpRefundOrder(event, OPENID);
+      break;
     case 'listOrders':
-      return vpListOrders(event, OPENID);
+      out = await vpListOrders(event, OPENID);
+      break;
     default:
-      return { code: 'BAD_PARAM', message: '未知 action' };
+      out = { code: 'BAD_PARAM', message: '未知 action' };
   }
+  // v2.7.2 通道握手标记：前端校验响应确来自虚拟支付交易层（旧直连实现无此字段——
+  // 「新前端 + 旧云端」组合会把 JSAPI 参数传给 requestVirtualPayment，报晦涩的 parameter error）
+  return { channel: 'virtual-pay', ...out };
 }
 
 module.exports = { bindDb, handleVirtualAction, deliverVirtualOrder, restoreMemberTierVirtual };

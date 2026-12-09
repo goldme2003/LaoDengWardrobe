@@ -206,13 +206,28 @@ const MemberPage: React.FC = () => {
       const { code } = await Taro.login();
       const res = await callMember('createOrder', { tier, jsCode: code });
       if (res && res.code === 'OK' && res.payData) {
-        payData = res.payData as unknown as VirtualPayData;
-        orderId = String(res.orderId || '');
-        // v2.1.5：暂存订单号——若支付后档位未即时生效，重进本页自动查单补发货
-        try {
-          Taro.setStorageSync(LAST_PAY_ORDER_KEY, orderId);
-        } catch (e) {
-          // 存储失败不影响支付
+        const pd = res.payData as unknown as VirtualPayData;
+        // v2.7.2 通道握手：响应须带虚拟支付通道标记且四参数齐全。缺失 = member 云函数仍为
+        // 旧直连实现（未部署 v2.7.x 或 PAY_CHANNEL≠virtual）——此时把 JSAPI 参数传给
+        // requestVirtualPayment 会报晦涩的 parameter error（signData/paySig/signature/mode Undefined）
+        const shapeOk =
+          typeof pd?.signData === 'string' &&
+          typeof pd?.paySig === 'string' &&
+          typeof pd?.signature === 'string' &&
+          typeof pd?.mode === 'string';
+        if (res.channel !== 'virtual-pay' || !shapeOk) {
+          console.error('[member] createOrder 响应非虚拟支付通道:', JSON.stringify(res).slice(0, 200));
+          failMsg =
+            '云端支付通道未切换：member 云函数仍为旧版实现。请在云开发控制台部署最新 member 云函数（含 vp-core/vp-actions），配置环境变量 PAY_CHANNEL=virtual 后重新部署，再重试';
+        } else {
+          payData = pd;
+          orderId = String(res.orderId || '');
+          // v2.1.5：暂存订单号——若支付后档位未即时生效，重进本页自动查单补发货
+          try {
+            Taro.setStorageSync(LAST_PAY_ORDER_KEY, orderId);
+          } catch (e) {
+            // 存储失败不影响支付
+          }
         }
       } else if (res && res.code === 'ALREADY_MEMBER') {
         failMsg = res.message || '已开通该档位';
