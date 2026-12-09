@@ -286,9 +286,73 @@ async function refundWxPayOrder(outTradeNo, totalFee, reasonText) {
   return { status, json, outRefundNo };
 }
 
+/** v2.8.0 退款状态定时对账（timer 触发器自动触发，亦可云开发控制台手工触发测试）。
+ * 根因背景：退款终态此前仅由两条被动路径修正——xpay_refund_notify 推送（处理失败重试 15 次后
+ * 放弃）与用户进账单页触发的 listOrders 复核；推送丢失且用户未回访时，订单将长期停留
+ * 「退款处理中」。本任务定期比对平台侧实际退款状态与本地存储状态，实际退款已完成而本地仍为
+ * 「退款中」时自动回写终态（并兜底还原档位）。
+ * 单笔独立容错：一笔失败不影响其余；全部写入幂等（终态回写，重复执行无副作用）。
+ * 触发器配置见本目录 config.json（refundStatusSyncTimer，每 5 分钟）。 */
+async function syncRefundOrders() {
+  const startedAt = Date.now();
+  let scanned = 0;
+  let refunded = 0;
+  let failed = 0;
+  let errors = 0;
+  try {
+    const res = await db
+      .collection('orders')
+      .where({ status: 'refunding' })
+      .orderBy('updatedAt', 'asc')
+      .limit(100)
+      .get();
+    const orders = res.data || [];
+    scanned = orders.length;
+    // 虚拟支付交易层复核（query_order：8=退款成功 / 7=退款失败 / 其余仍在途）；直连历史单走旧通道复核
+    const vp = require('./vp-actions.js');
+    vp.bindDb(db);
+    for (const order of orders) {
+      try {
+        const st =
+          order.payChannel === 'virtual'
+            ? await vp.refreshVirtualRefundStatus(order)
+            : await refreshRefundStatus(order);
+        if (st === 'refunded') refunded++;
+        else if (st === 'refund_failed') failed++;
+      } catch (e) {
+        errors++;
+        console.error('[member] 退款定时对账单笔失败:', order.outTradeNo || order._id, e.message);
+      }
+    }
+  } catch (e) {
+    console.error('[member] 退款定时对账扫描失败:', e.message);
+    return { code: 'SYNC_ERROR', message: e.message };
+  }
+  console.info(
+    '[member] 退款定时对账完成: scanned =', scanned, 'refunded =', refunded,
+    'refund_failed =', failed, 'errors =', errors, 'elapsed =', Date.now() - startedAt, 'ms'
+  );
+  return {
+    code: 'OK',
+    scanned,
+    refunded,
+    refundFailed: failed,
+    errors,
+    elapsedMs: Date.now() - startedAt
+  };
+}
+
 exports.main = async (event = {}) => {
   const { OPENID } = cloud.getWXContext();
   const action = event.action || 'getMember';
+
+  // ---------- v2.8.0 timer 触发器路由：定时对账事件不携带 action/openid，先于用户请求分发 ----------
+  if (
+    event &&
+    (event.Type === 'Timer' || event.$Type === 'Timer' || event.TriggerName || event.triggerName)
+  ) {
+    return await syncRefundOrders();
+  }
 
   // ---------- v2.7.0 支付通道路由（方案 A：双通道并存）----------
   // PAY_CHANNEL=virtual（默认，虚拟支付合规通道）：createOrder/queryOrder/refundOrder/listOrders
