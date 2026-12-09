@@ -244,11 +244,36 @@ async function queryWxRefundOrder(outRefundNo) {
   return { status, json, state };
 }
 
-/** 「退款中」订单向平台复核最新状态并回写订单（用户重进页面即可看到退款进度） */
-async function refreshRefundStatus(order) {
-  if (!order.refundOrderId) return order.status === 'refunded' ? 'refunded' : 'refunding';
+/** 「退款中」订单向平台复核最新状态并回写订单（用户重进页面即可看到退款进度）。
+ * v2.8.0：历史直连单缺退款单号（早期版本未落库 refundOrderId）时，以支付查单 trade_state
+ * 兜底判定——REFUND = 平台侧退款已完成 → 回写 refunded 并还原档位（存量卡单自动修正）。
+ * detailSink（可选）：传入对象时回传诊断明细（directTradeState / directQueryError），不改变返回契约。 */
+async function refreshRefundStatus(order, detailSink) {
+  // v2.8.0 支付查单兜底：trade_state = REFUND 即平台侧退款已完成（退款单号缺失/退款单资源
+  // 失效——如换 AppID/商户后历史退款单查不到——均以此判定存量卡单并自动回写终态）
+  const tradeStateFallback = async () => {
+    try {
+      const { state } = await queryWxPayOrder(order.outTradeNo);
+      if (detailSink) detailSink.directTradeState = state;
+      if (state === 'REFUND') {
+        const now = Date.now();
+        await db.collection('orders').doc(order._id).update({
+          data: { status: 'refunded', refundedAt: order.refundedAt || now, updatedAt: now }
+        });
+        await restoreMemberTier(order.openid);
+        console.info('[member] 历史单退款兜底回写（trade_state=REFUND）:', order.outTradeNo);
+        return 'refunded';
+      }
+    } catch (e) {
+      if (detailSink) detailSink.directQueryError = String(e.message).slice(0, 120);
+      console.warn('[member] 退款状态兜底（支付查单）失败：', e.message);
+    }
+    return order.status === 'refunded' ? 'refunded' : 'refunding';
+  };
+  if (!order.refundOrderId) return tradeStateFallback();
   try {
     const { state } = await queryWxRefundOrder(order.refundOrderId);
+    if (detailSink) detailSink.refundState = state;
     const now = Date.now();
     if (state === 'SUCCESS') {
       await db.collection('orders').doc(order._id).update({
@@ -262,8 +287,10 @@ async function refreshRefundStatus(order) {
       });
       return 'refund_failed';
     }
+    if (!state) return await tradeStateFallback();
     return 'refunding';
   } catch (e) {
+    if (detailSink) detailSink.refundQueryError = String(e.message).slice(0, 120);
     console.warn('[member] 退款状态复核失败：', e.message);
     return 'refunding';
   }
@@ -299,6 +326,7 @@ async function syncRefundOrders() {
   let refunded = 0;
   let failed = 0;
   let errors = 0;
+  const details = [];
   try {
     const res = await db
       .collection('orders')
@@ -312,17 +340,20 @@ async function syncRefundOrders() {
     const vp = require('./vp-actions.js');
     vp.bindDb(db);
     for (const order of orders) {
+      const detail = { outTradeNo: order.outTradeNo || order._id, channel: order.payChannel || '' };
       try {
-        const st =
+        detail.result =
           order.payChannel === 'virtual'
             ? await vp.refreshVirtualRefundStatus(order)
-            : await refreshRefundStatus(order);
-        if (st === 'refunded') refunded++;
-        else if (st === 'refund_failed') failed++;
+            : await refreshRefundStatus(order, detail);
+        if (detail.result === 'refunded') refunded++;
+        else if (detail.result === 'refund_failed') failed++;
       } catch (e) {
         errors++;
+        detail.error = String(e.message).slice(0, 120);
         console.error('[member] 退款定时对账单笔失败:', order.outTradeNo || order._id, e.message);
       }
+      details.push(detail);
     }
   } catch (e) {
     console.error('[member] 退款定时对账扫描失败:', e.message);
@@ -338,6 +369,7 @@ async function syncRefundOrders() {
     refunded,
     refundFailed: failed,
     errors,
+    details,
     elapsedMs: Date.now() - startedAt
   };
 }
