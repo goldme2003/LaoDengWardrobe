@@ -325,6 +325,9 @@ async function refreshVirtualRefundStatus(order) {
             updatedAt: now
           }
         });
+      // v2.8.0：退款终态确认时兜底还原档位（幂等）——推送丢失时由本复核/定时对账路径检出，
+      // 档位还原不再依赖「发起退款时已还原」的单一路径假设
+      await restoreMemberTierVirtual(order.openid);
       return 'refunded';
     }
     if (st === 7) {
@@ -555,4 +558,10 @@ async function handleVirtualAction(action, event, OPENID) {
   return { channel: 'virtual-pay', ...out };
 }
 
-module.exports = { bindDb, handleVirtualAction, deliverVirtualOrder, restoreMemberTierVirtual };
+module.exports = {
+  bindDb,
+  handleVirtualAction,
+  deliverVirtualOrder,
+  restoreMemberTierVirtual,
+  refreshVirtualRefundStatus
+};

@@ -154,7 +154,9 @@ async function restoreMemberTier(openid) {
 }
 
 /** 退款终态处理：推送触发时机 = 退款完成后；显式失败标记（RefundStatus 含 FAIL/ABNORMAL）置 refund_failed，
- * 其余（含缺省）按退款成功回写（推送丢失仍有 member.listOrders 查单复核兜底） */
+ * 其余（含缺省）按退款成功回写（推送丢失仍有 member.listOrders 查单复核兜底）。
+ * v2.8.0：状态回写改为条件更新（status 未达终态才写入）——与用户侧 listOrders 复核 / member 定时
+ * 对账（refundStatusSyncTimer）并发时防重复覆盖、防旧值覆盖新值；成功回写后档位还原兜底。 */
 async function handleRefundNotify(outTradeNo, openid, refundFee, refundStatus) {
   const res = await db.collection('orders').where({ outTradeNo }).limit(1).get();
   const order = res.data && res.data[0];
@@ -168,24 +170,38 @@ async function handleRefundNotify(outTradeNo, openid, refundFee, refundStatus) {
   }
   const statusText = String(refundStatus || '').toUpperCase();
   const failed = /FAIL|ABNORMAL|CLOSED/.test(statusText);
+  const _ = db.command;
   const now = Date.now();
   if (failed) {
     if (order.status === 'refund_failed') return true;
-    await db.collection('orders').doc(order._id).update({
-      data: { status: 'refund_failed', updatedAt: now }
-    });
+    const updRes = await db
+      .collection('orders')
+      .where({ _id: order._id, status: _.neq('refund_failed') })
+      .update({ data: { status: 'refund_failed', updatedAt: now } });
+    if (!updRes.stats || updRes.stats.updated === 0) {
+      console.info('[vpNotify] 退款失败标记并发幂等跳过（已由其他路径回写）:', outTradeNo);
+      return true;
+    }
     console.info('[vpNotify] 退款失败/异常 outTradeNo =', outTradeNo, 'status =', statusText);
     return true;
   }
   if (order.status === 'refunded') return true; // 幂等
-  await db.collection('orders').doc(order._id).update({
-    data: {
-      status: 'refunded',
-      refundedAt: now,
-      refundFee: Number(refundFee) || order.refundFee || order.totalFee,
-      updatedAt: now
-    }
-  });
+  // v2.8.0：回调返回退款成功 → 直接条件更新为终态 refunded（不依赖定时对账，消除轮询延迟窗口）
+  const updRes = await db
+    .collection('orders')
+    .where({ _id: order._id, status: _.neq('refunded') })
+    .update({
+      data: {
+        status: 'refunded',
+        refundedAt: now,
+        refundFee: Number(refundFee) || order.refundFee || order.totalFee,
+        updatedAt: now
+      }
+    });
+  if (!updRes.stats || updRes.stats.updated === 0) {
+    console.info('[vpNotify] 退款完成回写并发幂等跳过（已由其他路径回写）:', outTradeNo);
+    return true;
+  }
   await restoreMemberTier(order.openid);
   console.info('[vpNotify] 退款完成，档位还原 openid =', order.openid, 'outTradeNo =', outTradeNo);
   return true;
