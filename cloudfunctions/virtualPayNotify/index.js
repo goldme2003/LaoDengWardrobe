@@ -211,7 +211,11 @@ exports.main = async (event = {}) => {
   try {
     const payload = locatePayload(event);
     const eventName = pickField(payload, 'Event');
-    const outTradeNo = pickField(payload, 'OutTradeNo');
+    // v2.8.2 根因修复：xpay 推送的商户订单号实测字段名为 MchOrderId（2026-12-10 日志实锤：
+    // {"Event":"xpay_refund_notify","MchOrderId":"LDW...","MchRefundId":...,"RefundFee":"1000",...}），
+    // 此前按文档假设取 OutTradeNo 取不到值 → 退款/发货推送全部被拒（MISSING_OUT_TRADE_NO），
+    // 重试 15 次耗尽后信号永久丢失。两个字段名均兼容。
+    const outTradeNo = pickField(payload, 'OutTradeNo') || pickField(payload, 'MchOrderId');
     const openid = pickField(payload, 'OpenId');
     const wxOrderId = pickField(payload, 'MchOrderNo');
     const transactionId = pickField(payload, 'TransactionId');
